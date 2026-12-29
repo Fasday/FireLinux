@@ -6,7 +6,7 @@
 /// minimize and maximize, learn the window's states (activated, maximized, tiled, ...) and the window manager's
 /// capabilities.</summary>
 /// <remarks>The contract (see README.md, "IFireLinuxWindowFrame"): FireLinux registers an object implementing
-/// IFireLinuxWindowFrame as an FMX platform service when it connects (FmuxInit, next to IFireLinuxNativeWindow).
+/// IFireLinuxWindowFrame as an FMX platform service when it connects to the display.
 /// A library that must not depend on FireLinux declares the same interfaces (same GUIDs, the same methods in the
 /// same order, the same signatures, Delphi's default calling convention) and asks for the service with
 /// TPlatformServices.Current.SupportsPlatformService(IID, Intf). The declaration comes from FMR Ribbon

@@ -4,7 +4,7 @@ unit FireLinux.Input;
 interface
 
 uses
-  System.Types, FMUX.Api, FireLinux.RasterFrame;
+  System.Types, FireLinux.Backend, FireLinux.RasterFrame;
 
 type
   // UI thread. Linux evdev codes, independent of layout and IME. Code 0 resets all keys.
@@ -19,7 +19,7 @@ type
   IWindowInput = interface
     procedure Detach;
     procedure SetRecognizer(Index: Integer; Enabled: Boolean);
-    procedure Contact(Kind: TFmuxTouchKind; Seq: NativeInt; const Client: TPointF; UseLast: Boolean = False);
+    procedure Contact(Kind: TContactAction; Seq: NativeInt; const Client: TPointF; UseLast: Boolean = False);
     procedure Cancel;
     procedure LongPress;
     procedure Hover(const Client: TPointF);
@@ -29,9 +29,13 @@ type
     procedure DrawHint(Frame: PRasterFrame);
   end;
 
-function AttachInput(Wnd: Pointer; const Info: TFmuxCreateStruct): IWindowInput;
+function AttachInput(Wnd: Pointer; const Info: TWindowBinding): IWindowInput;
 
-procedure AssignInputApi;
+procedure RegisterInputService;
+procedure AddTooltip(Wnd: Pointer; Text: PChar); cdecl;
+procedure RemoveTooltip(Wnd: Pointer); cdecl;
+procedure AddGestureRecognizer(Wnd: Pointer; ARec: Integer);
+procedure RemoveGestureRecognizer(Wnd: Pointer; ARec: Integer);
 
 procedure PhysicalKey(Code: Word; Pressed: Boolean);
 
@@ -65,31 +69,30 @@ type
   TWindowInput = class(TInterfacedObject, IWindowInput)
   private
     FWnd: Pointer;
-    FInfo: TFmuxCreateStruct;
+    FInfo: TWindowBinding;
     FPoints: TArray<TContact>;
-    FEnabled: set of TFmuxGestureKind;
+    FEnabled: set of TInteractiveGesture;
     FActive: Boolean;
-    FKind: TFmuxGestureKind;
+    FKind: TInteractiveGesture;
     FHoldTimer, FHintTimer: NativeInt;
-    FDistance, FAngle, FPreviousAngle: Single;
+    FDistance, FAngle: Single;
     FMoved, FMulti, FTapPending, FCancelling: Boolean;
     FLastTap: Int64;
     FTapPos: TPointF;
     FHint: string;
     FHovering, FShown: Boolean;
     FPointer: TPointF;
-    procedure Gesture(Kind: TFmuxGestureKind; State: TFmuxGestureState);
+    procedure Gesture(Kind: TInteractiveGesture; State: TGesturePhase);
     procedure FinishGesture;
     procedure Move;
     procedure Tap;
-    procedure DeliverTap(Kind: TFmuxGestureKind);
     procedure HideHint;
     procedure ArmHint;
   public
-    constructor Create(Wnd: Pointer; const Info: TFmuxCreateStruct);
+    constructor Create(Wnd: Pointer; const Info: TWindowBinding);
     procedure Detach;
     procedure SetRecognizer(Index: Integer; Enabled: Boolean);
-    procedure Contact(Kind: TFmuxTouchKind; Seq: NativeInt; const Client: TPointF; UseLast: Boolean = False);
+    procedure Contact(Kind: TContactAction; Seq: NativeInt; const Client: TPointF; UseLast: Boolean = False);
     procedure Cancel;
     procedure LongPress;
     procedure Hover(const Client: TPointF);
@@ -134,7 +137,7 @@ begin
       Handler(Code, Pressed);
 end;
 
-function AttachInput(Wnd: Pointer; const Info: TFmuxCreateStruct): IWindowInput;
+function AttachInput(Wnd: Pointer; const Info: TWindowBinding): IWindowInput;
 begin
   Result := TWindowInput.Create(Wnd, Info);
   Windows.Add(Wnd, Result);
@@ -153,7 +156,7 @@ begin
   AddTooltip(Wnd, nil);
 end;
 
-procedure AddGestureRecognizer(Wnd: Pointer; ARec: Integer); cdecl;
+procedure AddGestureRecognizer(Wnd: Pointer; ARec: Integer);
 var
   Input: IWindowInput;
 begin
@@ -161,7 +164,7 @@ begin
     Input.SetRecognizer(ARec, True);
 end;
 
-procedure RemoveGestureRecognizer(Wnd: Pointer; ARec: Integer); cdecl;
+procedure RemoveGestureRecognizer(Wnd: Pointer; ARec: Integer);
 var
   Input: IWindowInput;
 begin
@@ -169,27 +172,23 @@ begin
     Input.SetRecognizer(ARec, False);
 end;
 
-procedure AssignInputApi;
+procedure RegisterInputService;
 begin
   if not TPlatformServices.Current.SupportsPlatformService(IFireLinuxPhysicalKeyboard) then
   begin
     Keyboard := TPhysicalKeyboard.Create;
     TPlatformServices.Current.AddPlatformService(IFireLinuxPhysicalKeyboard, Keyboard);
   end;
-  FMUX.Api.FmuxAddTooltip := AddTooltip;
-  FMUX.Api.FmuxRemoveTooltip := RemoveTooltip;
-  FMUX.Api.FmuxAddGestureRecognizer := AddGestureRecognizer;
-  FMUX.Api.FmuxRemoveGestureRecognizer := RemoveGestureRecognizer;
 end;
 
 procedure StopTimer(var Timer: NativeInt);
 begin
   if Timer <> 0 then
-    FmuxDestroyTimer(Timer);
+    Driver.RemoveTimer(Timer);
   Timer := 0;
 end;
 
-procedure HoldTimer(Data, Code: Pointer); cdecl;
+procedure HoldTimer(Data, Code: Pointer);
 var
   Input: IWindowInput;
 begin
@@ -197,7 +196,7 @@ begin
     Input.LongPress;
 end;
 
-procedure HintTimer(Data, Code: Pointer); cdecl;
+procedure HintTimer(Data, Code: Pointer);
 var
   Input: IWindowInput;
 begin
@@ -205,12 +204,12 @@ begin
     Input.ShowHint;
 end;
 
-constructor TWindowInput.Create(Wnd: Pointer; const Info: TFmuxCreateStruct);
+constructor TWindowInput.Create(Wnd: Pointer; const Info: TWindowBinding);
 begin
   inherited Create;
   FWnd := Wnd;
   FInfo := Info;
-  FInfo.Title := nil;
+  FInfo.Title := '';
 end;
 
 procedure TWindowInput.Detach;
@@ -220,22 +219,22 @@ begin
   StopTimer(FHintTimer);
   Windows.Remove(FWnd);
   FWnd := nil;
-  FInfo := Default(TFmuxCreateStruct);
+  FInfo := Default(TWindowBinding);
 end;
 
 procedure TWindowInput.SetRecognizer(Index: Integer; Enabled: Boolean);
 var
-  Kind: TFmuxGestureKind;
+  Kind: TInteractiveGesture;
 begin
-  if not InRange(Index, 0, Ord(High(TFmuxGestureKind))) then
+  if not InRange(Index, 0, Ord(High(TInteractiveGesture))) then
     Exit;
-  Kind := TFmuxGestureKind(Index);
+  Kind := TInteractiveGesture(Index);
   if Enabled then
     Include(FEnabled, Kind)
   else
   begin
     Exclude(FEnabled, Kind);
-    if Kind = TFmuxGestureKind.LongTap then
+    if Kind = TInteractiveGesture.LongTap then
       StopTimer(FHoldTimer);
     if FActive and (FKind = Kind) then
       FinishGesture;
@@ -252,22 +251,20 @@ begin
   Result := ArcTan2(Sin(A - B), Cos(A - B));
 end;
 
-procedure TWindowInput.Gesture(Kind: TFmuxGestureKind; State: TFmuxGestureState);
+procedure TWindowInput.Gesture(Kind: TInteractiveGesture; State: TGesturePhase);
 var
-  Value: TFmuxGestureData;
+  Value: TGestureDelta;
   A: Single;
 begin
   if (FWnd = nil) or not Assigned(FInfo.Gesture) then
     Exit;
   FKind := Kind;
-  FActive := State <> TFmuxGestureState.Finish;
-  Value := Default(TFmuxGestureData);
+  FActive := State <> TGesturePhase.Finish;
+  Value := Default(TGestureDelta);
   if Length(FPoints) = 2 then
   begin
     A := Angle(FPoints[0].Position, FPoints[1].Position);
     Value.Angle := DeltaAngle(A, FAngle);
-    Value.AngleDelta := DeltaAngle(A, FPreviousAngle);
-    FPreviousAngle := A;
     Value.Offset := FPoints[0].Position.Distance(FPoints[1].Position) - FDistance;
   end;
   FInfo.Gesture(FInfo.Data, Kind, State, Value);
@@ -276,17 +273,17 @@ end;
 procedure TWindowInput.FinishGesture;
 begin
   if FActive then
-    Gesture(FKind, TFmuxGestureState.Finish);
+    Gesture(FKind, TGesturePhase.Finish);
 end;
 
 procedure TWindowInput.LongPress;
 begin
   StopTimer(FHoldTimer);
   if (Length(FPoints) = 1) and not FMoved and not FMulti and
-    (TFmuxGestureKind.LongTap in FEnabled) then
+    (TInteractiveGesture.LongTap in FEnabled) then
   begin
     FTapPending := False;
-    Gesture(TFmuxGestureKind.LongTap, TFmuxGestureState.Start);
+    Gesture(TInteractiveGesture.LongTap, TGesturePhase.Start);
   end;
 end;
 
@@ -297,65 +294,37 @@ var
 begin
   if FActive then
   begin
-    Gesture(FKind, TFmuxGestureState.Inertia);
+    Gesture(FKind, TGesturePhase.Update);
     Exit;
   end;
   if not FMoved then
     Exit;
-  // FMXLinux has one gesture target. Lock on the dominant movement until release.
-  if (Length(FPoints) = 1) and not FMulti and (TFmuxGestureKind.Pan in FEnabled) then
-    Gesture(TFmuxGestureKind.Pan, TFmuxGestureState.Start)
+  // Keep the dominant movement until release.
+  if (Length(FPoints) = 1) and not FMulti and (TInteractiveGesture.Pan in FEnabled) then
+    Gesture(TInteractiveGesture.Pan, TGesturePhase.Start)
   else if Length(FPoints) = 2 then
   begin
     A := FPoints[0].Position;
     B := FPoints[1].Position;
     Zoom := Abs(A.Distance(B) - FDistance);
     Turn := Abs(DeltaAngle(Angle(A, B), FAngle)) * FDistance;
-    if not (TFmuxGestureKind.Zoom in FEnabled) then
+    if not (TInteractiveGesture.Zoom in FEnabled) then
       Zoom := 0;
-    if not (TFmuxGestureKind.Rotate in FEnabled) then
+    if not (TInteractiveGesture.Rotate in FEnabled) then
       Turn := 0;
     if (Turn > Zoom) and (Turn >= Slop) then
-      Gesture(TFmuxGestureKind.Rotate, TFmuxGestureState.Start)
+      Gesture(TInteractiveGesture.Rotate, TGesturePhase.Start)
     else if Zoom >= Slop then
-      Gesture(TFmuxGestureKind.Zoom, TFmuxGestureState.Start)
-    else if (TFmuxGestureKind.Pan in FEnabled) and
+      Gesture(TInteractiveGesture.Zoom, TGesturePhase.Start)
+    else if (TInteractiveGesture.Pan in FEnabled) and
       ((A + B).Distance(FPoints[0].Origin + FPoints[1].Origin) >= 2 * Slop) then
-      Gesture(TFmuxGestureKind.Pan, TFmuxGestureState.Start);
-  end;
-end;
-
-// FMXLinux 1.82's TLinuxWindowHandle.Gesture forwards pan, rotate, zoom
-// and long tap only. Route discrete taps to the enabled control on this form.
-procedure TWindowInput.DeliverTap(Kind: TFmuxGestureKind);
-var
-  I: Integer;
-  Form: TCommonCustomForm;
-  Hit, Target: IGestureControl;
-  Info: TGestureEventInfo;
-begin
-  if (FWnd = nil) or (FInfo.Data = nil) or (Screen = nil) or (Length(FPoints) = 0) then
-    Exit;
-  for I := 0 to Screen.FormCount - 1 do
-  begin
-    Form := Screen.Forms[I];
-    if Pointer(Form) <> FInfo.Data then
-      Continue;
-    Info := Default(TGestureEventInfo);
-    Info.Location := FPoints[0].Position;
-    Info.TapLocation := FPoints[High(FPoints)].Position;
-    Info.GestureID := igiZoom + Ord(Kind);
-    Info.Flags := [TInteractiveGestureFlag.gfBegin, TInteractiveGestureFlag.gfEnd];
-    if Supports(Form.ObjectAtPoint(Form.ClientToScreen(Info.Location)), IGestureControl, Hit) and
-      Supports(Hit.GetFirstControlWithGesture(TInteractiveGesture(Ord(Kind))), IGestureControl, Target) then
-      Target.CMGesture(Info);
-    Exit;
+      Gesture(TInteractiveGesture.Pan, TGesturePhase.Start);
   end;
 end;
 
 procedure TWindowInput.Tap;
 var
-  Kind: TFmuxGestureKind;
+  Kind: TInteractiveGesture;
   Now: Int64;
 begin
   if FMoved or not FTapPending or FActive then
@@ -367,9 +336,9 @@ begin
     if Now - FPoints[1].Down > TapMs then
       Exit;
     if FPoints[1].Down - FPoints[0].Down >= TapMs then
-      Kind := TFmuxGestureKind.PressAndTap
+      Kind := TInteractiveGesture.PressAndTap
     else
-      Kind := TFmuxGestureKind.TwoFingerTap;
+      Kind := TInteractiveGesture.TwoFingerTap;
   end
   else
   begin
@@ -383,14 +352,12 @@ begin
       Exit;
     end;
     FLastTap := 0;
-    Kind := TFmuxGestureKind.DoubleTap;
+    Kind := TInteractiveGesture.DoubleTap;
   end;
   if Kind in FEnabled then
   begin
-    Gesture(Kind, TFmuxGestureState.Start);
-    FinishGesture;
     try
-      DeliverTap(Kind);
+      Gesture(Kind, TGesturePhase.Finish);
     except
       Application.HandleException(nil);
     end;
@@ -399,7 +366,7 @@ end;
 
 // FMX expects screen coordinates and queries its touch table during Gesture.
 // Begin/update the touch first and finish gestures before removing the contact.
-procedure TWindowInput.Contact(Kind: TFmuxTouchKind; Seq: NativeInt; const Client: TPointF; UseLast: Boolean);
+procedure TWindowInput.Contact(Kind: TContactAction; Seq: NativeInt; const Client: TPointF; UseLast: Boolean);
 var
   I: Integer;
   P: TPointF;
@@ -412,7 +379,7 @@ begin
   I := 0;
   while (I < Length(FPoints)) and (FPoints[I].Seq <> Seq) do
     Inc(I);
-  if Kind = TFmuxTouchKind.TouchBegin then
+  if Kind = TContactAction.TouchBegin then
   begin
     if I <> Length(FPoints) then
       Exit;
@@ -422,13 +389,13 @@ begin
       FMoved := False;
       FMulti := False;
       FTapPending := True;
-      if TFmuxGestureKind.LongTap in FEnabled then
-        FHoldTimer := FmuxCreateTimer(HoldMs, HoldTimer, FWnd, nil);
+      if TInteractiveGesture.LongTap in FEnabled then
+        FHoldTimer := Driver.AddTimer(HoldMs, HoldTimer, FWnd, nil);
     end
     else
     begin
       StopTimer(FHoldTimer);
-      if FActive and (FKind = TFmuxGestureKind.LongTap) then
+      if FActive and (FKind = TInteractiveGesture.LongTap) then
         FTapPending := True;
       FinishGesture;
       if (FWnd = nil) or (I <> Length(FPoints)) then
@@ -439,7 +406,6 @@ begin
         FTapPending := False;
       FDistance := FPoints[0].Position.Distance(Client);
       FAngle := Angle(FPoints[0].Position, Client);
-      FPreviousAngle := FAngle;
     end;
     SetLength(FPoints, I + 1);
     FPoints[I].Down := MonotonicMs;
@@ -456,9 +422,9 @@ begin
     FLastTap := 0;
     StopTimer(FHoldTimer);
   end;
-  P := FmuxClientToScreen(FWnd, FPoints[I].Position);
+  P := Driver.ClientToScreen(FWnd, FPoints[I].Position);
   Click := False;
-  if Kind = TFmuxTouchKind.TouchEnd then
+  if Kind = TContactAction.TouchEnd then
   begin
     StopTimer(FHoldTimer);
     Click := not FMulti and not FMoved and not FActive and FTapPending;
@@ -472,16 +438,16 @@ begin
     FInfo.Touch(FInfo.Data, Kind, P.X, P.Y, Seq);
   if (FWnd = nil) or FCancelling then
     Exit;
-  if (Kind = TFmuxTouchKind.TouchUpdate) and (I < Length(FPoints)) and (FPoints[I].Seq = Seq) then
+  if (Kind = TContactAction.TouchUpdate) and (I < Length(FPoints)) and (FPoints[I].Seq = Seq) then
     Move
   else if Click and Assigned(FInfo.Motion) then
   begin
     // Commit a tap only after it can no longer become a drag, hold or multi-touch gesture.
     if FInfo.Popup and HandlePopupMenuPress(P) then
       Exit;
-    FInfo.Motion(FInfo.Data, TFmuxMotionKind.Down, P.X, P.Y, FMUX_STATE_LEFT);
+    FInfo.Motion(FInfo.Data, TPointerAction.Down, P.X, P.Y, FMUX_STATE_LEFT);
     if Assigned(FInfo.Motion) then
-      FInfo.Motion(FInfo.Data, TFmuxMotionKind.Up, P.X, P.Y, FMUX_STATE_LEFT);
+      FInfo.Motion(FInfo.Data, TPointerAction.Up, P.X, P.Y, FMUX_STATE_LEFT);
   end;
 end;
 
@@ -500,14 +466,14 @@ begin
     StopTimer(FHoldTimer);
     FLastTap := 0;
     FinishGesture;
-    // FMUX has no cancel phase. Balance every begin without synthesizing clicks.
+    // Balance every begin without synthesizing clicks.
     while (Length(FPoints) > 0) and (FWnd <> nil) do
     begin
       C := FPoints[High(FPoints)];
       SetLength(FPoints, Length(FPoints) - 1);
-      P := FmuxClientToScreen(FWnd, C.Position);
+      P := Driver.ClientToScreen(FWnd, C.Position);
       if Assigned(FInfo.Touch) then
-        FInfo.Touch(FInfo.Data, TFmuxTouchKind.TouchEnd, P.X, P.Y, C.Seq);
+        FInfo.Touch(FInfo.Data, TContactAction.Cancel, P.X, P.Y, C.Seq);
     end;
   finally
     FCancelling := False;
@@ -520,7 +486,7 @@ begin
   if FShown then
   begin
     FShown := False;
-    FmuxInvalidateRect(FWnd, RectF(0, 0, MaxInt, MaxInt));
+    Driver.InvalidateRect(FWnd, RectF(0, 0, MaxInt, MaxInt));
   end;
 end;
 
@@ -528,7 +494,7 @@ procedure TWindowInput.ArmHint;
 begin
   if FHovering and (FHint <> '') and (FHintTimer = 0) and not FShown and
     (Length(FPoints) = 0) then
-    FHintTimer := FmuxCreateTimer(500, HintTimer, FWnd, nil);
+    FHintTimer := Driver.AddTimer(500, HintTimer, FWnd, nil);
 end;
 
 procedure TWindowInput.SetHint(const Text: string);
@@ -564,7 +530,7 @@ begin
   if FHovering and (FHint <> '') then
   begin
     FShown := True;
-    FmuxInvalidateRect(FWnd, RectF(0, 0, MaxInt, MaxInt));
+    Driver.InvalidateRect(FWnd, RectF(0, 0, MaxInt, MaxInt));
   end;
 end;
 

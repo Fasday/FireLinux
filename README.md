@@ -7,28 +7,30 @@ Object Pascal and talks directly to the display server. It supports Cairo/Pango 
 FireLinux prefers Wayland at startup and uses X11 if Wayland is unavailable. Set `FIRELINUX_BACKEND` to select a
 backend explicitly. See [X11 fallback](#x11-fallback) for dependencies and limits.
 
-See [building Hello](#building-hello) for a Linux64 smoke test.
+See [building Hello](#building-hello) for a Linux64 smoke test and [automated checks](tests/README.md)
+for the isolated Wayland and X11 suite.
 
 ## How it works
 
-FMX for Linux calls libfmux through the function pointers of `FMUX.Api`. FireLinux supplies
-[`src/FMUX.Api.pas`](src/FMUX.Api.pas), a shared module that preserves the Linux64 ABI of FMX Linux 1.82.
-It initializes every pointer with a stub that logs calls and returns a default value.
-`FireLinux.Backend.Factory` installs shared FMUX callbacks and the selected display backend. The Wayland
-and X11 adapters each install their own window, event-loop, input and clipboard callbacks. If connecting to
-Wayland fails in automatic mode, the factory resets the function pointers and installs X11.
+At startup, `FMX.Platform` calls `RegisterCorePlatformServices` in
+[`FMX.Platform.Linux`](src/FMX.Platform.Linux.pas). FireLinux registers its own services with
+`TPlatformServices`. The application loop, timers, windows, monitors, pointer and text input use the
+[`TDisplayDriver`](src/FireLinux.Backend.pas) class selected at startup. Automatic selection tries the
+real Wayland connection once and can fall back to X11 before creating any windows.
 
-The platform logic of `FMX.Platform.Linux` (forms, menus loop, text service, ...) stays Embarcadero's; FireLinux
-implements what libfmux did:
+FireLinux also supplies the Linux units for the canvas, OpenGL context, clipboard, controls, printer,
+media and browser. The application still uses Delphi's FireMonkey framework, including `FMX.Forms`,
+`FMX.Graphics`, gesture recognition and keyboard shortcut helpers.
 
 | Unit | What it is |
 |---|---|
-| `FireLinux.Backend.Factory`, `FireLinux.Fmux` | Backend selection, FMUX dispatch and shared bitmap, dialog and OpenGL callbacks. |
-| `src/Backends/Wayland` | Wayland FMUX adapter, compositor protocol, input, drag and drop, and the native surface service. |
-| `src/Backends/X11` | X11 FMUX adapter and Xlib bindings for windows, XImage presentation, input and the ICCCM clipboard. |
+| `FMX.Platform.Linux`, `FireLinux.Platform`, `FireLinux.Display` | Platform registration, form handles, application and window services, timers and display metrics. |
+| `FireLinux.Backend`, `FireLinux.Backend.Factory` | Driver contract and startup selection. |
+| `src/Backends/Wayland` | Wayland driver, compositor protocol, input, drag and drop, and the native surface service. |
+| `src/Backends/X11` | X11 driver and Xlib bindings for windows, XImage presentation, input and the ICCCM clipboard. |
 | `src/Rendering`, `src/Dialogs` | Shared rendering, EGL contexts, Vulkan, D-Bus and file dialogs. |
 | `FireLinux.VulkanCanvas` | FMX GPU canvas adapter for [ordinary forms and bitmaps](#vulkan-canvas-for-ordinary-fmx-forms), including partial repaints and direct path fills. |
-| `FireLinux.Cairo`, `FireLinux.CairoApi` | FMX's default Linux canvas (`FMX.Canvas.Linux`) served by the FMUX canvas, text layout and bitmap codec functions on the system's cairo, Pango and gdk-pixbuf (loaded with `dlopen` on first use); contributed by [Hemul GM](https://github.com/HemulGM) |
+| `FireLinux.Cairo`, `FireLinux.CairoApi` | Cairo, Pango and gdk-pixbuf rendering and text layout (loaded with `dlopen` on first use); contributed by [Hemul GM](https://github.com/HemulGM). |
 | `FireLinux.Wayland.Platform` | The Wayland side, independent of FMX: connection and globals, outputs, the event loop (display fd + eventfd for wake-ups + timers + watched descriptors, `prepare_read`/`read_events` so other readers such as Vulkan WSI can share the display), `TWlWindow` (xdg_toplevel / xdg_popup, wl_shm double/triple buffering, frame callbacks, damage, scale, client-side decorations, export with xdg-foreign), pointer, keyboard (xkbcommon keymap, key repeat, compose/dead keys), cursors (cursor-shape-v1 or an Xcursor theme through libwayland-cursor), clipboard (wl_data_device) |
 | `FireLinux.Dialogs`, `FireLinux.DialogTypes`, `FireLinux.Portal`, `FireLinux.DBus`, `FireLinux.FileDialog` | Dialogs behind a replaceable backend: file dialogs through the xdg-desktop-portal FileChooser (over a small D-Bus client in Pascal, no libdbus), FMX's own file dialog form when there is no portal, message dialogs and input queries with FMX's forms (see [Dialogs](#dialogs)); contributed by [Hemul GM](https://github.com/HemulGM) |
 | `FireLinux.Wayland.Client`, `FireLinux.Xkb`, `FireLinux.Wayland.Cursor` | Bindings of libwayland-client, libxkbcommon, libwayland-cursor, loaded with `dlopen`: programs start without link-time dependencies and say what is missing |
@@ -37,7 +39,8 @@ implements what libfmux did:
 | `FireLinux.Keys` | XKB keysyms / evdev codes -> FMX virtual keys |
 | `FireLinux.Wayland.Native` | `IFireLinuxNativeWindow`, the contract for GPU canvases (below) |
 | `FireLinux.FontManager` | FMX application font registration and enumeration through Fontconfig and Pango |
-| `FireLinux.FmuxLoad` | Calls `FMUX.Api.LoadLib` from `FMUX.Api`'s implementation uses, before FMX's units that call the FMUX functions initialize, whatever unit a program reaches first (the cycle `FMUX.Api` → `FireLinux.Backend.Factory` → FMX → `FMX.Platform.Linux` → `FMUX.Api` otherwise let `FMX.Platform.Linux` call `FmuxSetLog` while it was nil) |
+| `FireLinux.Api`, `FireLinux.Fmux` | Application API and shared implementations for the two display drivers. |
+| `src/Compatibility/FMUX.Api.pas` | Linux64 callbacks for precompiled FireMonkey units and third-party components. |
 | `FireLinux.Camera`, `FireLinux.V4L2`, `FireLinux.Camera.Pixels`, `FireLinux.Camera.Jpeg` | [Camera capture with V4L2](#camera-capture-with-v4l2) for both backends. |
 | `FireLinux.Frame` | `IFireLinuxWindowFrame`, the contract for programs that draw their own title bar (below) |
 | `FireLinux.SystemFont` | FMX's `IFMXSystemFontService`: the default font of `TFont` (GNOME's `font-name` through the settings portal, else fontconfig's `sans-serif`) |
@@ -45,17 +48,15 @@ implements what libfmux did:
 **Painting on Wayland.** FireLinux submits raster frames as wl_shm buffers with damage information.
 Frame callbacks pace repaints. Vulkan can also present directly to the compositor.
 
-- **FMX's default canvas** uses `TFireLinuxCanvas`, a subclass of `FMX.Canvas.Linux.TLinuxCanvas` registered
-  at application initialization for the built-in Linux canvas service. It calls the FMUX canvas functions
-  (paths, fills, strokes, gradients, clips, bitmaps), text layouts and
-  bitmap codecs. libfmux implemented them with cairo, Pango and gdk-pixbuf; `FireLinux.Cairo` does the same on the
-  system's libraries. The paint context is a cairo context over the window's retained frame: FMX repaints only the
+- **The default canvas** is `FMX.Canvas.Linux.TLinuxCanvas`. It calls `FireLinux.Cairo` directly for paths,
+  fills, strokes, gradients, clips, bitmaps and text. `FireLinux.BitmapCodec` handles image streams.
+  The paint context is a Cairo context over the window's retained frame: FMX repaints only the
   damaged region, and each wl_shm buffer (they rotate, so a buffer holds an older frame) gets the regions that changed
   since its frame. Text is antialiased in grayscale (a Wayland client does not know the subpixel order of the screen).
-  `TFireLinuxTextLayout` maps `TTextLayout.AddAttribute` ranges from UTF-16 to Pango byte offsets before measuring.
+  `TLinuxTextLayout` maps `TTextLayout.AddAttribute` ranges from UTF-16 to Pango byte offsets before measuring.
   Memo presentations can set colours, font families, sizes, weights, slant, stretch, underline and strikeout
-  per range. Hit testing and rendering share the same layout. Explicitly creating the stock `TLinuxTextLayout`
-  bypasses this support. Use `TTextLayoutManager.DefaultTextLayout` or `TextLayoutByCanvas` for the active canvas.
+  per range. Hit testing and rendering share the same layout. Use `TTextLayoutManager.DefaultTextLayout`
+  or `TextLayoutByCanvas` for the active canvas.
 - **The Skia raster canvas** (`FMX.Skia`, `GlobalUseSkia := True`, `libsk4d.so` next to the program) gets the frame
   as its context, renders the window into an FMUX bitmap (plain memory) and copies it with `FmuxCanvasDrawBitmap`.
 - **FMX GPU canvas** uses the Vulkan context for ordinary forms and bitmaps when
@@ -67,30 +68,46 @@ Frame callbacks pace repaints. Vulkan can also present directly to the composito
 
 ## FMUX compatibility and logging
 
-`FMUX.Api` exposes the FMXLinux 1.82 constants `ResName`, `LibName`, `LibVer`, `LibRev`,
-`FMUX_INIT_NOWAYLAND` and `FMUX_INIT_NOBROADWAY` for source compatibility. The library
-identifiers describe the original API. FireLinux has no Broadway backend. FMXLinux 1.82
-passes `FMUX_INIT_NOWAYLAND` even in a Wayland session, so FireLinux uses
-`FIRELINUX_BACKEND` for backend selection. Native window handles are XIDs or
-`wl_surface` pointers. Code that expects GTK widgets must adapt to the selected backend.
+Use [`FireLinux.Api`](src/FireLinux.Api.pas) in application code for the desktop, camera, menu,
+bitmap and utility calls below. Replace `uses FMUX.Api` with `uses FireLinux.Api` and update
+qualified calls, for example `FireLinux.Api.IsWayland`. The version and bitmap operations and
+`IsWayland` are ordinary routines; call them directly without an `Assigned` check.
 
-On Wayland and X11, forms containing `TWebBrowser` can open with a blank browser area.
-`FmuxIsWebViewInstalled` returns `True` to skip the FMXLinux 1.82 WebKit error dialog
-during form creation. Both `FmuxCreateWebView` and `IWebKit2GTK.GetWebView` return
-`nil`. FireLinux logs a warning once. Navigation can trigger the FMX pre-load
-handler, but the placeholder loads no pages, runs no JavaScript and sends no
-load completion events.
+[`FMUX.Api`](src/Compatibility/FMUX.Api.pas) supplies the exact unit name required by the
+precompiled Linux64 DCUs. `FMX.Forms` passes a version record to `FmuxSetVersionInfo`,
+`FMX.Pickers.Default` reads `IsWayland`, and `FMX.Skia.Canvas` uses four bitmap operations.
+The unit binds these six callbacks to `FireLinux.Api`. There is no generation step, vendor
+interface import, `LoadLib` or libfmux resource.
 
-On both backends, `TMediaPlayer` and `TMediaPlayerControl` can be created and linked
-without VLC. Setting `FileName` in code or in an FMX form keeps the player in
-`TMediaState.Unavailable`. `FmuxMediaInstalled` returns `True` to skip the FMXLinux 1.82
-installation dialog. `FmuxCreateMedia` logs a warning once and returns `nil`.
-The placeholder does not open files or play audio or video.
+Components that already use `FMUX.Api` can also call these operations without changing their `uses` clause:
+
+| Component use | Compatible calls |
+|---|---|
+| Opening files and links | `FmuxOpenFile`, `FmuxOpenUrl` |
+| Directory views | `FmuxGetFileType`, `FmuxGetFileIcon`, `FmuxBitmapDestroy` |
+| Font enumeration and registration | `FmuxGetFontCount`, `FmuxGetFontName`, `FmuxAddCustomFont`, `FmuxAddCustomFontFromData` |
+| Touch keyboards | `FmuxGenKeyDown`, `FmuxGenKeyUp`, `FmuxShiftStateToState` |
+
+`FmuxShiftStateToState` is a regular Delphi function. It converts `TShiftState` to the input mask
+accepted by both keyboard callbacks. The two APIs share the same desktop handlers and font registry.
+
+**TMS FNC:** `FMX.TMSFNCWebBrowser.Unix` compiles, but its embedded browser expects a GTK window. Passing an XID
+or `wl_surface` to its GTK functions is unsafe.
+
+**Source compatibility:** applications using the former low-level FMUX window, timer, canvas,
+clipboard or printing functions must migrate to the corresponding FMX services. Use
+`FIRELINUX_BACKEND` for backend selection. Native handles are XIDs or `wl_surface` pointers.
+Code that expects GTK widgets must adapt to the selected backend.
+
+`TWebBrowser` remains a placeholder: `IWebKit2GTK.GetWebView` returns `nil`. Navigation can trigger
+the FMX pre-load handler. The control loads no pages and runs no JavaScript. FireLinux supplies
+camera capture and registers no playback codecs. `TMediaPlayer` reports `TMediaState.Unavailable`
+for unsupported files.
 
 `FmuxSetLog` replaces the process-wide diagnostic callback on either backend. The callback
 has the signature `procedure(S: PChar); cdecl` and runs on the calling thread. Copy the text
 during the call if you need to keep it. Each line starts with `FireLinux:` and the severity.
-FMXLinux 1.82 installs a callback that writes to stdout. Calling `FmuxSetLog(nil)` restores
+The default destination is stderr. Calling `FmuxSetLog(nil)` restores
 stderr. Recursive messages and messages whose handler raises an exception also go to stderr.
 The callback can replace itself. A call already in progress may still finish on the old handler.
 
@@ -172,7 +189,7 @@ Unlisted monitors keep the default. FireLinux does not guess UI scale from physi
 It refreshes the layout on RandR and X resource changes. Moving a form with `SetBounds` uses the
 target monitor's scale for its logical dimensions. For a move or resize reported by the window
 manager, the server's pixel geometry determines the new logical size. Use `Form.Handle.Scale`
-for the current window. `FmuxGetScreenScale` describes the primary monitor.
+for the current window. `IFMXScreenService.GetScreenScale` describes the primary monitor.
 The external `IFireLinuxNativeWindow` API remains Wayland-only. FireLinux's built-in
 Vulkan and OpenGL `TForm3D` renderers present to both X11 and Wayland.
 
@@ -199,9 +216,8 @@ omits enter/leave events, the reported monitor can stay stale. This was observed
 nested GNOME Shell 3.36 instance moving a normal window between two outputs.
 A move with a resize or a transition to fullscreen delivered the missing output events.
 
-Run `python3 tests/wayland-layout.py ./DesktopChecks` on Linux to check negative coordinates,
-overlapping output membership, scale changes and unplug without a leave event.
-The [fixture](tests/wayland-layout.py) starts its own Wayland socket.
+[DisplayChecks](tests/DisplayChecks.dpr) covers negative coordinates, fractional scales, output selection
+and removal. The [Wayland fixture](tests/Host/Host.Wayland.pas) uses a private socket pair.
 
 **Coordinates.** Wayland clients do not know where their windows are. Every window keeps a virtual origin (what FMX
 set with `SetWindowRect`); `ClientToScreen`/`ScreenToClient` and the screen positions of mouse events use it, so
@@ -225,11 +241,8 @@ stay-on-top forms and popups have separate layers. The compositor controls deskt
 and focus. Mouse capture redirects events delivered to the application's surfaces, using
 virtual coordinates. It cannot intercept events sent to other applications.
 
-Run [WindowManagementChecks](tests/WindowManagementChecks.dpr) with `FIRELINUX_PRIVATE_TEST=1`
-on a private Xvfb without a window manager or a private Wayland compositor. The X11 test
-moves the pointer. To check activation messages, cross-surface capture, output selection
-and work area updates with a private Wayland socket, run
-`python3 tests/wayland-protocol-checks.py ./WindowManagementChecks --wire`.
+The [test runner](tests/README.md) runs [InputChecks](tests/InputChecks.dpr) on a private Xvfb and headless Weston.
+[WindowChecks](tests/WindowChecks.dpr) exercises frame capabilities and remapping with old and current xdg-shell versions.
 
 **Decorations.** With `zxdg_decoration_manager_v1` the compositor draws the title bar (KWin, sway). Without it
 (WSLg, Weston, GNOME), or when the compositor answers "client-side" (sway with `border csd`), FireLinux draws
@@ -260,6 +273,11 @@ and decoded using GdkPixbuf. Each transferred format is limited to 16 MiB, and c
 to 16 million pixels. Wayland needs a seat and an input serial to publish a selection to other applications.
 A value copied before the first input is available within the process and is published on the next pointer or key event.
 
+To enumerate font families, call `FmuxGetFontCount()` to refresh the list, then call `FmuxGetFontName(I)`
+for indices `0` through `Count - 1`. Copy the returned `PChar` to a string before refreshing the list.
+`FmuxAddCustomFont` and `FmuxAddCustomFontFromData` return a negative family handle on success.
+Pass the handle to `FmuxGetFontName` to read the family name. Zero indicates failure or duplicate data.
+
 Use `TFontManager.AddCustomFontFromFile` or `AddCustomFontFromStream` to register fonts for the application.
 Register separate Regular, Bold, and Italic files under the same family and select the face through the FMX
 font style. FireLinux lists the family once. Cairo/Pango refreshes its font map after each new file.
@@ -288,7 +306,7 @@ Coordinates are logical pixels. X11 applies the desktop scale. Local Wayland coo
 virtual positions returned by `Form.ClientToScreen`. Local events go synchronously through the FMX
 callbacks, respect modal windows, and keep a drag on the pressed window. They cannot move the system
 pointer or provide a compositor input serial. Use 1/2/3 for left/middle/right or the FMUX button state
-bits. Wheel arguments accept notch counts or multiples of 120. Positive Y scrolls up. FMXLinux only
+bits. Wheel arguments accept notch counts or multiples of 120. Positive Y scrolls up. FMX only
 consumes the vertical axis locally. Pass a virtual key with #0 for a shortcut, or a character for text.
 Use matching down/up calls. X11 uses the current keyboard group and rejects unmappable characters.
 
@@ -328,8 +346,8 @@ end;
 
 The process needs read/write access to the camera's `/dev/videoN` node. Enumeration filters out metadata,
 codecs, inaccessible nodes and unsupported formats. The first matching node in numeric order is the default.
-Use `TCaptureDeviceManager.Current` to select a specific video device. FMX Linux 1.82 caches the device list.
-If a camera disconnects, FireLinux releases its buffers and stops delivery. FMUX has no disconnect callback,
+Use `TCaptureDeviceManager.Current` to select a specific video device. The manager caches the device list.
+If a camera disconnects, FireLinux releases its buffers and stops delivery. There is no disconnect callback,
 so the component may still report active. Stop and restart capture after reconnecting at the same path.
 
 The driver selects the actual size and frame rate. FireLinux requests the current mode first and negotiates
@@ -343,14 +361,12 @@ ABGR32 and baseline MJPEG/JPEG, including frames without standard Huffman tables
 adapted from RetroMul under MIT. Capture needs no extra multimedia libraries. Limits are 16,777,216
 pixels and 128 MiB per input buffer. Multi-planar devices, Bayer data and H.264 streams are unsupported.
 
-Build [CameraChecks](tests/CameraChecks.dpr) for Linux64 with `FIRELINUX_CAMERA_TEST` defined for the
-simulated driver and FMX checks. Without this define it checks conversions and lists local devices.
-Pass `--live` to that build to capture three frames twice from the default camera without saving images.
-Select either backend with `FIRELINUX_BACKEND=x11` or `FIRELINUX_BACKEND=wayland`.
+The runner builds [CameraChecks](tests/CameraChecks.dpr) with `FIRELINUX_CAMERA_TEST` and a separate DCU
+directory. It exercises pixel conversion, a simulated V4L2 device and stopping capture from the frame callback.
 
 ## Printing and PDF
 
-Wayland and X11 share the same FMUX printer and Cairo PDF implementation. Direct export works without
+Wayland and X11 share `FMX.Printer.Linux` and the Cairo PDF implementation. Direct export works without
 a print server. Use `TLinuxCanvas.CreatePDF` from `FMX.Canvas.Linux`. Width and height are PDF points
 (72 per inch). Call `NewPage` between pages in an active scene. The caller owns the stream. Free the
 canvas before reading or closing the stream so Cairo can write the fonts and the cross-reference table.
@@ -383,7 +399,7 @@ For `FMX.Printer`, use `TPrintDialog`, `TPageSetupDialog` and the regular `Print
 **Print to File** device is always available. To save without a dialog, select this device and call
 `FireLinux.Printing.SetPrintOutputFile(FileName)` before the next job. A successful job replaces that
 file atomically. `TLinuxPrinterDevice.AlwaysAskOutputFile := True` forces a save prompt.
-Check `FireLinux.Printing.LastPrintError` after `EndDoc` because the FMXLinux wrapper ignores its result.
+Check `FireLinux.Printing.LastPrintError` after `EndDoc` for errors during submission.
 
 - The existing Cairo installation needs [PDF surface support](https://www.cairographics.org/manual/cairo-PDF-Surfaces.html).
   Pages retain text and vector graphics. Bitmaps are copied when drawn so their originals can be reused.
@@ -393,10 +409,8 @@ Check `FireLinux.Printing.LastPrintError` after `EndDoc` because the FMXLinux wr
   the spooler accepted the job. A printer's physical output and hardware margins depend on the driver.
 - Page setup edits portrait paper margins in millimetres. Paper enumeration and custom sizes use inches.
   The built-in list covers 14 common sizes, filtered by recognised CUPS PageSize names where available.
-  FMXLinux uses 300 dpi for the printable canvas. Its `Printer.Copies` getter always returns 1.
-  Use the print dialog for multiple copies and render the selected range in your own `TPrinter` loop.
-  `FmuxPrinterRun` handles a one-based range for its callback. The separate `TPrinterSetupDialog`
-  is disabled in FMXLinux 1.82 and never calls FMUX.
+  FireLinux uses a 300 dpi printable canvas. Set `Printer.Copies` or use the print dialog and render
+  the selected range in your own `TPrinter` loop. `FmuxPrinterRun` handles a one-based range for its callback.
 
 ## Touch, gestures and hints
 
@@ -404,12 +418,11 @@ FireLinux receives touchscreen events through [wl_touch](https://wayland.freedes
 on Wayland and [XInput 2.2](https://www.x.org/releases/current/doc/inputproto/XI2proto.txt) on X11.
 The X11 backend uses the existing Xlib connection. Mouse and keyboard input remain available without XI2.
 Contacts stay with the original client window and use FMX logical coordinates. A single tap produces a click
-on release. Cancelling a sequence closes the contacts without clicking, since FMUX has no separate cancel event.
+on release. Cancelling a sequence delivers `TTouchAction.Cancel` without clicking.
 
 Set a control's `Touch.InteractiveGestures` and handle `OnGesture`. The recognizers support Pan, Zoom,
 Rotate, LongTap, TwoFingerTap, PressAndTap and DoubleTap. Each window tracks its own registrations.
-One continuous gesture wins per movement. FMXLinux 1.82 forwards four continuous gestures, so
-FireLinux also dispatches the three discrete tap gestures to the enabled FMX control under the finger.
+One continuous gesture wins per movement. The platform dispatches gestures to the enabled control under the finger.
 These gestures use touchscreen contacts. Trackpad gestures and touch window dragging are outside this path.
 
 Set `Hint` and `ShowHint` as usual. After 500 ms of hovering, a wrapped Pango hint appears inside the
@@ -434,8 +447,8 @@ depends on the installed GdkPixbuf loaders. Without a usable icon the result is 
 
 ## Dialogs
 
-`TOpenDialog`, `TSaveDialog` and `SelectDirectory` (FMX calls `FmuxFilesDialog`) and FMX's synchronous message
-dialogs (`FmuxMessageDialog`) go to a **dialog backend** (`FireLinux.Dialogs`, `IFireLinuxDialogBackend` in
+`TOpenDialog`, `TSaveDialog`, `SelectDirectory`, message dialogs and input queries use a shared
+**dialog backend** (`FireLinux.Dialogs`, `IFireLinuxDialogBackend` in
 `FireLinux.DialogTypes`). The default one:
 
 - **File dialogs through xdg-desktop-portal** (`org.freedesktop.portal.FileChooser`, the desktop's own dialog: GNOME,
@@ -470,16 +483,16 @@ type
 SetFireLinuxDialogBackend(TMyDialogs.Create);
 ```
 
-Limits: FMX reads the result of `FmuxFilesDialog` from a buffer of 1024 characters, so a multiple selection keeps
-the names that fit (a warning in the log names how many); `GetFireLinuxDialogBackend.FileDialog` has no such limit. The
-portal's dialogs ask before overwriting whatever `ofOverwritePrompt` says (GTK and KDE always do). Under GNOME
+The native FMX service returns selected paths directly as strings. Only legacy callers of `FmuxFilesDialog`
+need to provide a buffer. The portal may ask before overwriting regardless of `ofOverwritePrompt`. Under GNOME
 50 the portal's file dialog is Nautilus (xdg-desktop-portal-gnome hands it over), which refuses to run as root.
 
 ## Requirements
 
 - Delphi 13 (RAD Studio 37.0) with the Linux platform (Enterprise/Architect) and precompiled FMX for Linux
   units compatible with the FMX Linux 1.82 ABI. Configure the Linux64 SDK and the platform library path
-  in RAD Studio. The build uses this repository's `src/FMUX.Api.pas`.
+  in RAD Studio. The build links `FMX.Controls.Linux.res` from the installed Linux64 library path.
+  Keep the Delphi SDK, its style resources and precompiled framework units in the local installation.
 - Use the X11 libraries listed [above](#x11-fallback) or a Wayland compositor with
   `wl_compositor`, `wl_shm` and `xdg_wm_base`. Wayland uses libwayland-client0 and libxkbcommon0.
   Install libwayland-cursor0 for cursors on compositors without cursor-shape-v1.
@@ -507,11 +520,29 @@ FIRELINUX_BACKEND=wayland ./Hello --selftest
 FIRELINUX_BACKEND=x11 ./Hello --selftest
 ```
 
+## Automated checks
+
+Run from PowerShell with a Linux64 SDK and the [WSL test dependencies](tests/README.md):
+
+```powershell
+.\tests\run.ps1 -Sdk D:\LinuxSDK\ubuntu-22.04 -Distro Ubuntu-26.04
+```
+
+The Linux64 test projects use DUnitX from RAD Studio. The [Delphi test host](tests/Host/FireLinuxTests.dpr) builds into `out/tests/Release`
+and writes per-scenario logs, `results/summary.json` and a combined `results/junit.xml` for CI.
+Add `-Skia` for the Skia raster canvas and `-WSLg` to check visible RAIL windows from Windows.
+`-Stress` runs 10,000 window cycles on each backend. The default suite also checks clipboard exchange
+with independent Wayland clients, X11 drag and drop with GTK 3, input through a nested Weston, and
+clean failure when the display server goes away.
+
 ## Using it in a project
 
 1. Use the Linux64 unit paths from [Hello.dproj](samples/Hello/Hello.dproj). They include
-   `src`, `src/Backends/Wayland`, `src/Backends/Wayland/Protocols`, `src/Backends/X11`, `src/Rendering` and `src/Dialogs`.
-   If the .dpr lists `FMUX.Api` explicitly, point that entry to `src/FMUX.Api.pas`.
+   `src`, `src/Compatibility`, `src/Backends/Wayland`, `src/Backends/Wayland/Protocols`,
+   `src/Backends/X11`, `src/Rendering` and `src/Dialogs`.
+   Remove explicit references to SDK copies of `FMX.Platform.Linux`, `FMX.Canvas.Linux`,
+   `FMX.Context.Linux` and `FMUX.Api`, or point them at this repository's files. In an existing
+   project, change any `src/FMUX.Api.pas` reference to `src/Compatibility/FMUX.Api.pas`.
 2. That is all for FMX's default canvas (cairo). For the Skia canvas instead, in the .dpr:
 
    ```pascal
@@ -523,8 +554,19 @@ FIRELINUX_BACKEND=x11 ./Hello --selftest
      ...
    ```
 
-Put FireLinux sources before package copies of `FMUX.Api` and rebuild all units when changing backends
-at build time.
+Put all FireLinux paths before the RAD Studio and GetIt library paths. After switching implementations,
+use **Build** (`-B`) with a clean DCU output directory. Mixing old and new Linux units can produce `F2051`.
+
+For a service-level check, build [PlatformChecks.dpr](tests/PlatformChecks.dpr) with the same unit paths
+plus `tests` for [CheckRunner](tests/CheckRunner.pas) and [CheckSupport](tests/CheckSupport.pas).
+Run it through `tests\run.ps1 -RunOnly -Match PlatformChecks` on a private display: it replaces the clipboard contents and uses a temporary PDF file. It checks
+window ownership, display metrics, the version callback, text and binary clipboard formats, image transfer,
+PDF export, printing and creation of optional components. It never submits a job to a physical printer.
+
+To check window lifetime on WSLg or another Wayland compositor without changing the clipboard, run
+`FIRELINUX_BACKEND=wayland ./PlatformChecks --wayland-remap`. It exercises repeated hide, close and
+show operations, checks the frame geometry, and verifies that externally presented and published
+surfaces stay valid. Repeat with `FIRELINUX_CSD=0` to exercise windows without client-side decorations.
 
 Delphi 13.2's precompiled Linux64 `FMX.Filter.o` already contains its own `CLOUDS` texture. If you
 rebuild `FMX.Filter.pas` from source, include `src` in the resource search path to use the supplied
@@ -581,31 +623,24 @@ Keep the context selection fixed after initialization. With `FIRELINUX_LOG=2`, c
   system. Compare full invalidations and local updates separately. A Vulkan device without
   WSI also incurs readback and raster presentation costs.
 
-Run [Form3DChecks](tests/Form3DChecks.dpr) with `--require-vulkan --require-canvas` and
-[CairoChecks](tests/CairoChecks.dpr) with `--require-canvas` in the Vulkan canvas environment.
-Repeat with `FIRELINUX_GPU_PRESENT=0` to test raster output. For a slower partial frame,
-add `--stress-damage` to the Form3DChecks command. It adds overdraw before clearing the
-test image and compares the partial update with a full repaint. On X11 use
-`FIRELINUX_X11_SCALE=1.5` for fractional scaling. The test pumps events until a new
-paint has run and `TVulkanContext.WindowReadbackPending` is false. This checks that the
-client frame is available for capture, without waiting for physical screen refresh.
+[Form3DChecks](tests/Form3DChecks.dpr) changes a rectangle's color over five frames, waits for pending
+readbacks, checks pixels inside and outside the update and verifies that the Vulkan context used partial frames.
+The runner repeats the test with `FIRELINUX_GPU_PRESENT=0` for raster output.
 
-The text test changes the tint over five scenes, checks that warm glyphs require no new uploads, then reads the
-last frame. `VulkanDevice.Counters` exposes cumulative submissions, synchronous
+`VulkanDevice.Counters` exposes cumulative submissions, synchronous
 submissions, upload counts and bytes, atlas tiles, draws and graphics pipeline binds.
 `DirectFans`, `StencilDraws`, `MergedDraws`, `PartialFrames` and `RenderPixels` track direct path
 fills, stencil-enabled draws, batches merged by the Vulkan context, partial frames and the
 total render area of ordinary form paints. The FMX helper can already combine primitives
 before they reach the GPU context. `AnalyticShapes` counts shapes using fragment coverage.
-The edge tests in `CairoChecks` exercise fractional placement, translucent outlines, round
-corners, circles and hairlines on both canvases.
+[CairoChecks](tests/CairoChecks.dpr) compares partial repaints against a full redraw at 1×, 1.5× and 2×.
 Synchronous submissions exclude waiting for a previously submitted slot to be reused.
 
 ## 3D rendering on Wayland and X11
 
 FireLinux defaults to Vulkan for `TForm3D` and `TViewport3D`. Initialization is lazy.
 If the Vulkan loader or device cannot initialize, the default selection tries the
-FMXLinux OpenGL renderer before FMX allocates its global 3D resources. The 2D
+FireLinux OpenGL renderer before FMX allocates its global 3D resources. The 2D
 canvas remains unchanged. The Hello demo's 3D tab shows a textured cube and lit sphere.
 
 ```sh
@@ -631,7 +666,9 @@ FireLinux avoids a round trip through a CPU bitmap on each such frame.
   surfaces, Xlib surfaces, resize and out-of-date images. FireLinux calls
   `XInitThreads` before opening its X display for [Vulkan WSI](https://docs.vulkan.org/spec/latest/chapters/VK_KHR_surface/wsi.html).
 - OpenGL blits the resolved FBO texture to the EGL window and calls `eglSwapBuffers`.
-  Wayland uses the [Wayland EGL window ABI](https://raw.githubusercontent.com/wayland-mirror/wayland/main/egl/wayland-egl-backend.h).
+  Direct presentation on Wayland uses `libwayland-egl.so.1` to create, resize and release the native EGL window.
+  OpenGL uses raster presentation if that library is missing or if the Delphi runtime has reserved
+  page zero and Mesa could misinterpret the Wayland EGL window version as a pointer.
   `FireLinux.OpenGL` uses the system `libEGL.so.1` and `libGL.so.1`, desktop
   compatibility GL, `EGL_KHR_surfaceless_context` and the Wayland or X11 EGL platform.
   Main and worker contexts share textures. Join worker threads before shutdown.
@@ -677,9 +714,7 @@ FireLinux keeps Cairo as the default 2D canvas.
 
 When using `TCanvasHelper` directly, call `Flush` before changing only the gradient
 style. RAD Studio 13's `TGradient.Equal` ignores the style and can batch a linear
-and radial fill together. The Linux OpenGL context in FMXLinux 1.82 also reads
-packed BGRA vertex colors as RGBA, swapping red and blue in fills and tints.
-Vulkan preserves the color supplied to the helper.
+and radial fill together.
 
 Vulkan implements all 61 filters in the RAD Studio 13 FMX filter manager.
 The 38 [image filters](shaders/filter.frag) and 23 [transitions](shaders/transition.frag)
@@ -718,8 +753,7 @@ slots after the eight lights. The three-argument overload takes the pixel shader
 SPIR-V and slot names. Each empty name after a parameter reserves another vec4
 for it. For example, `['Transform', '', '', '', 'Weights', '', 'Bias']` maps
 a matrix, a pair of vectors and a single vector. Pass values by name with
-`SetShaderVariable`. See [the test shader](tests/VulkanBindings.frag) and
-[its material](tests/VulkanChecks.dpr).
+`SetShaderVariable`. [VulkanChecks](tests/VulkanChecks.dpr) registers a test material using the viewport shaders.
 
 Unsupported shader names and formats raise errors. Keep scene and material updates
 on the UI thread. Each context has two slots for draw buffers, descriptor sets and
@@ -741,26 +775,17 @@ They do not imply concurrent writes to the same render target.
 
 ### Checking 3D output
 
-Run [Form3DChecks](tests/Form3DChecks.dpr) on each backend for rotation, captures,
-hide/show, a second window, MSAA changes and resize. With `--require-vulkan --no-capture`
-check the WSI log and absence of readback allocations. [VulkanChecks](tests/VulkanChecks.dpr)
-and [OpenGLChecks](tests/OpenGLChecks.dpr) exercise the individual renderers.
-
-[DesktopChecks](tests/DesktopChecks.dpr) checks orientation, resize and isolated color
-changes. Use `--fullscreen` under a window manager. Add `--dual` on X11 with two
-side-by-side monitors and `--second` to require fullscreen on the second output.
-For adjacent 1024×800 X11 monitors named LEFT and RIGHT, test a round trip between
-100% and 150% with
-`FIRELINUX_BACKEND=x11 FIRELINUX_X11_SCALES='LEFT=1;RIGHT=1.5' ./DesktopChecks --dual --mixed`.
-On Wayland, use `--compositor-move` and move the window through the compositor after
-the resize. Add `--hidpi` for a move and resize to 380×232 on a 200% output.
+The [runner](tests/README.md) starts [Form3DChecks](tests/Form3DChecks.dpr) with `vulkan` or `opengl` on each
+backend. It checks captures, hide/show, resize and the actual presentation mode in the log.
+[VulkanChecks](tests/VulkanChecks.dpr) and [OpenGLChecks](tests/OpenGLChecks.dpr) also check rotation,
+render targets and MSAA changes in a viewport.
 
 ## IME and CJK input
 
 `FireLinux.Wayland.TextInput` binds `zwp_text_input_manager_v3` (interface version 1), follows its seat/surface focus,
 and enables input when an editable FMX control gains focus. Preedit, committed text and surrounding deletion
 are buffered until `done`; control changes discard old responses, while stale serials within one session apply
-text without prematurely publishing a new state. The FMUX start/change/commit callbacks update FMX composition.
+text without prematurely publishing a new state. The driver's preedit and commit callbacks update FMX composition.
 `TEdit` and `TMemo` supply surrounding text, selection and the actual caret rectangle in logical surface units.
 UTF-8 indices are converted to UTF-16 safely, with a 4000-byte surrounding window. State updates reflect text,
 caret movement and scrolling. Standard FMX disables IME for password fields; no password surrounding text is sent.
@@ -807,15 +832,10 @@ and returns the same opaque item handle. Callback data belongs to the caller and
 valid while installed. Recreating the main menu or destroying the window invalidates its handles.
 Use the normal `TMainMenu` service for actions, images and other properties outside the FMUX record.
 
-[LegacyMenuChecks](tests/LegacyMenuChecks.dpr) tests the six calls and the stock
-`TLinuxWindowHandle.CreateMainMenu` path. Compile the test programs with the same Linux64 unit
-and resource paths as Hello.
-
-[MainMenuChecks](tests/MainMenuChecks.dpr) exercises the service on both backends. On an isolated test display,
-set `FIRELINUX_PRIVATE_TEST=1` and pass `--backend-keys` to test keyboard routing via FMUX. X11 needs XTEST.
-For a nested Weston on a private X server, run the Wayland client with `--weston-keys <private-X-display>`
-to send keys through Weston and exercise `wl_keyboard`. These modes generate input and should only be used
-on private test displays.
+[LegacyMenuChecks](tests/LegacyMenuChecks.dpr) tests all six calls, shortcut dispatch and handle lifetime.
+[MainMenuChecks](tests/MainMenuChecks.dpr) exercises the menu service on both backends, including generated
+Ctrl+T, nested popups, mnemonics and destruction during an open menu loop. Use the private displays
+provided by the [runner](tests/README.md). X11 needs XTEST.
 
 ## Drag and drop
 
@@ -850,8 +870,8 @@ WSLg interoperability with Windows applications depends on its compositor/RDP im
 ## IFireLinuxNativeWindow (contract for GPU canvases)
 
 A GPU canvas (FastCanvas on Vulkan) creates its own `VkSurfaceKHR` for a window with
-`vkCreateWaylandSurfaceKHR(wl_display, wl_surface)`. FireLinux registers, when it connects (in `FmuxInit`, during
-the initialization of `FMX.Platform`), an FMX platform service:
+`vkCreateWaylandSurfaceKHR(wl_display, wl_surface)`. FireLinux registers an FMX platform service when
+it connects during the initialization of `FMX.Platform`:
 
 ```pascal
 type
@@ -870,9 +890,14 @@ same signatures; Delphi's default calling convention) and asks with
 `TPlatformServices.Current.SupportsPlatformService(IFireLinuxNativeWindow, Svc)` (`samples\Hello` does exactly
 that). Never change this declaration; extensions get a new interface with a new GUID. The rules:
 
-- The `wl_surface` is the window's content surface: it lives as long as the FMX window handle (also across
-  hide/show; popups get new xdg_popup objects at each show, the surface stays). Its size is the client area — the
-  client-side decorations are a separate subsurface.
+- A `wl_surface` returned by `GetWaylandSurface` stays valid until the FMX handle is destroyed, including
+  across `Hide` and `Show`. Its size is the client area. Client-side decorations use a separate subsurface.
+- **WSLg:** the Windows host can keep an unmapped Wayland window visible. On compositors advertising
+  `weston_rdprail_shell`, FireLinux destroys the content surface on hide and creates a fresh one on show.
+  The FMX handle, client size and frame settings survive. An active external presenter or a previous call to
+  `GetWaylandSurface`, `NativeHandle` or `NativeDrawingArea` prevents this workaround for that surface.
+  Such windows can remain visible until handle destruction. Use `GetBufferSize` and `GetScale` for size
+  queries without requesting a native pointer. Other compositors keep the same surface across hide/show.
 - `GetBufferSize`/`GetScale` change on resize and scale changes; FMX resizes its canvas then (form resize, and
   `TScaleChangedMessage` for scale changes).
 - `SetExternalPresentation(Handle, True)`: FireLinux keeps calling FMX's paint (the canvas renders and presents in
@@ -890,7 +915,7 @@ that). Never change this declaration; extensions get a new interface with a new 
 - The window counts as mapped (its popups are made, `CanParentPopups`) once the first paint after it was shown has
   returned: the presenter should have committed that frame by then (FastCanvas waits until its first frame of a
   window is presented).
-- Before FireLinux unmaps a window (FMX hides the form: `FmuxShowWindow(False)`, which attaches no buffer) the
+- Before FireLinux unmaps a window (FMX hides the form and the driver attaches no buffer) the
   presenter must have stopped presenting to it, and it must not present again before FireLinux paints the window
   after the compositor configured it again (a buffer committed to an unmapped xdg_surface is a protocol error).
   FastCanvas wraps FMX's `IFMXWindowService` for this (`HideWindow`, `ReleaseWindow`). FireLinux itself unmaps
@@ -905,7 +930,7 @@ that). Never change this declaration; extensions get a new interface with a new 
 A program that draws its own title bar (FMR Ribbon's integrated caption and tab row, a Chrome-like tab strip, ...)
 needs the platform to stop decorating its window and to start interactive moves and resizes for it:
 `xdg_toplevel.move`/`resize`/`show_window_menu` need the `wl_seat` and the serial of the pressing input event, which
-only the platform has. FireLinux registers this FMX platform service in `FmuxInit`, next to
+only the platform has. FireLinux registers this FMX platform service during display connection, alongside
 `IFireLinuxNativeWindow`. The declaration in [FireLinux.Frame](src/FireLinux.Frame.pas)
 is compatible with FMR Ribbon. A program declares the same interfaces (same GUIDs, the
 same methods in the same order, the same signatures, Delphi's default calling convention) and asks with

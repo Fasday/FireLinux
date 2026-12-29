@@ -1,42 +1,71 @@
-﻿/// <summary>FMX's default Linux canvas (FMX.Canvas.Linux, TLinuxCanvas: used when GlobalUseSkia is False) served
-/// through the FMUX canvas, text layout and bitmap codec functions, on the system's cairo, Pango and
-/// gdk-pixbuf (loaded at run time, FireLinux.CairoApi).</summary>
-/// <remarks>The FMUX context handle is a TCairoContext: over a window frame (CreateCairoFrame, made by
-/// FireLinux.Wayland.Fmux for each paint) or over an FMUX bitmap (FmuxCreateContext, for TBitmap canvases). What
-/// TLinuxCanvas expects: solid colors arrive with the opacity already in their alpha, gradients and bitmap brushes
-/// get it as the argument of FmuxCanvasFill/FmuxCanvasStroke; dash lengths are in units of the stroke width; FMX's
-/// radial gradients run from the edge (offset 0) to the center (offset 1).</remarks>
+﻿{ Cairo rendering, Pango layouts and gdk-pixbuf codecs for FireLinux. }
 unit FireLinux.Cairo;
 
 interface
 
 uses
-  System.Types, System.SysUtils;
+  System.Types, System.SysUtils, System.UITypes, FMX.Graphics, FMX.TextLayout;
 
 type
-  /// <summary>An FMUX bitmap: plain memory, premultiplied BGRA (as CAIRO_FORMAT_ARGB32), 4 bytes per pixel, no
-  /// padding. Shared with the bitmap functions of FireLinux.Wayland.Fmux.</summary>
-  TFmuxBitmap = record
-    Width, Height: Integer;
-    Data: Pointer;
-    OwnsData: Boolean;
+  PCairoPathPoint = ^TPathPoint;
+  TColorStop = record
+    Color: TAlphaColor;
+    Offset: Single;
   end;
+  PColorStop = ^TColorStop;
+  TStreamTransfer = function(Stream, Buffer: Pointer; Bytes: Cardinal): Integer; cdecl;
+  TPDFWriter = function(Instance, Buffer: Pointer; Bytes: Cardinal): Boolean; cdecl;
 
-  PFmuxBitmap = ^TFmuxBitmap;
 
-/// <summary>Assigns the canvas, text layout and bitmap codec functions of FMUX.Api.</summary>
-procedure AssignCairoApi;
+function CreatePDFContext(UserData: Pointer; Writer: TPDFWriter; W, H: Single): Pointer; cdecl;
+procedure DestroyPDFContext(Document: Pointer); cdecl;
+function CreateContext(Bitmap: Pointer): Pointer; cdecl;
+procedure Save(Context: Pointer); cdecl;
+procedure Restore(Context: Pointer); cdecl;
+procedure SetClipRects(Context: Pointer; const Rects: PRectF; const Count: Integer); cdecl;
+procedure IntersectClip(Context: Pointer; const R: TRectF); cdecl;
+procedure ExcludeClip(Context: Pointer; const R: TRectF); cdecl;
+procedure SetMatrix(Context: Pointer; M11, M12, M21, M22, M31, M32: Single); cdecl;
+procedure SetQuality(Context: Pointer; Quality: Integer); cdecl;
+procedure Clear(Context: Pointer; Color: TAlphaColor); cdecl;
+procedure ClearRect(Context: Pointer; R: TRectF; Color: TAlphaColor); cdecl;
+procedure SetColor(Context: Pointer; Color: TAlphaColor); cdecl;
+procedure SetGradient(Context: Pointer; P1, P2: TPointF; Stops: PColorStop; Count: Integer); cdecl;
+procedure SetRadialGradient(Context: Pointer; Center, P1, P2: TPointF; Stops: PColorStop; Count: Integer); cdecl;
+procedure SetBitmap(Context, Bitmap: Pointer; R: TRectF; Mode: Integer); cdecl;
+procedure RectPath(Context: Pointer; R: TRectF); cdecl;
+procedure EllipsePath(Context: Pointer; R: TRectF); cdecl;
+procedure LinePath(Context: Pointer; P1, P2: TPointF); cdecl;
+procedure Path(Context: Pointer; Pts: PCairoPathPoint; Count: Integer); cdecl;
+procedure Fill(Context: Pointer; Opacity: Single); cdecl;
+procedure Stroke(Context: Pointer; Opacity: Single); cdecl;
+function PtInPath(Pt: TPointF; Pts: PCairoPathPoint; Count: Integer): Boolean; cdecl;
+procedure SetStrokeWidth(Context: Pointer; Width: Single); cdecl;
+procedure SetStrokeCap(Context: Pointer; Cap: Integer); cdecl;
+procedure SetStrokeJoin(Context: Pointer; Join: Integer); cdecl;
+procedure SetStrokeDash(Context: Pointer; Offset: Single; DashArray: Pointer; Length: Integer); cdecl;
+function CreateText(const Source: TTextLayout; Width, Height: Single): Pointer;
+procedure DrawGPUText(const Canvas: TCanvas; Layout: Pointer; const Origin, TopLeft, MaxSize: TPointF;
+  Color: TAlphaColor; Opacity: Single);
+procedure DestroyText(Layout: Pointer); cdecl;
+procedure DrawText(Context, Layout: Pointer; X, Y, Opacity: Single);
+procedure GetTextRect(Layout: Pointer; var R: TRectF); cdecl;
+function PositionAtPoint(Layout: Pointer; Point: PPointF): Integer; cdecl;
+function MeasureRange(Layout: Pointer; Pos, Count: Integer; Region: PRectF): Integer; cdecl;
+function TextToPath(Layout: Pointer; Pts: PCairoPathPoint; Count: Integer): Integer; cdecl;
+function BitmapSave(WriteFunc: TStreamTransfer; Param: Pointer; W, H: Integer; Bits: Pointer; Extension: PChar): Boolean; cdecl;
+function LoadBitmap(ReadFunc: TStreamTransfer; Param: Pointer; var W, H: Integer; var Bits: Pointer; MaxPixels: Integer): Pointer;
 
 function FinishCairoPDF(Document: Pointer): Boolean;
 
 function CairoPDFPage(Context: Pointer): Boolean;
 
-procedure SetPrintLandscape(Context: Pointer; ShortEdge: Double);
+procedure SetPrintGeometry(Context: Pointer; Scale, Left, Top: Double);
 /// <summary>A cairo context over the pixels of a window frame (premultiplied BGRA, Stride bytes per row), scaled by
 /// Scale (buffer pixels per logical pixel). Free it with DestroyCairoFrame.</summary>
 
 function CreateCairoFrame(Bits: Pointer; Width, Height, Stride: Integer; Scale: Single): Pointer;
-/// <summary>Frees a context of CreateCairoFrame or FmuxCreateContext.</summary>
+/// <summary>Frees a context of CreateCairoFrame or CreateContext.</summary>
 
 procedure DestroyCairoFrame(Context: Pointer); cdecl;
 /// <summary>True when Context is a context of this unit (FMX's cairo canvas), not a PRasterFrame (Skia canvas).</summary>
@@ -53,13 +82,12 @@ function DecodeBitmapBytes(const Bytes: TBytes; MaxPixels: Integer; out W, H: In
 implementation
 
 uses
-  System.Classes, System.UITypes, System.Math, System.Generics.Collections,
-  FMX.Platform, FMX.Forms, FMX.Graphics, FMX.TextLayout, FMX.Canvas.Linux,
+  System.Classes, System.Math, System.Generics.Collections,
   FMX.Types, FMX.Types3D, FMX.Canvas.GPU, FireLinux.Vulkan,
-  FireLinux.VulkanCanvas, FMUX.Api, FireLinux.CairoApi, FireLinux.Log;
+  FireLinux.Bitmaps, FireLinux.CairoApi, FireLinux.Log;
 
 type
-  /// <summary>What FmuxSave/FmuxRestore keep besides cairo's own state.</summary>
+  /// <summary>Additional state preserved by Save and Restore.</summary>
   TCairoState = record
     AlphaInSource: Boolean;
     Degenerate: Boolean;
@@ -67,14 +95,14 @@ type
 
   TCairoPDF = class
     Surface, UserData: Pointer;
-    Writer: TFmuxPDFWriter;
+    Writer: TPDFWriter;
     Failed: Boolean;
     destructor Destroy; override;
   end;
 
   TCairoContext = class
     PDF: Boolean;
-    LandscapeEdge: Double;
+    PrintLeft, PrintTop: Double;
     Surface, Cr: Pointer;
     Scale: Double;
     /// <summary>The current source already carries FMX's opacity (solid colors: TLinuxCanvas multiplies it into the
@@ -98,7 +126,6 @@ type
     SpriteColor: TAlphaColor;
     SpriteScale: Single;
     SpriteBounds: TRectF;
-    GroupOpacity: Single;
     Text: string;
     Utf8: UTF8String;
     /// <summary>Byte offset in Utf8 of each UTF-16 index of Text (the low surrogate of a pair has the offset of its
@@ -115,8 +142,7 @@ begin
   Result := TCairoContext(Context);
 end;
 
-// FMXLinux names the document surface "PDFContext". FmuxCreateContext
-// creates a separate drawing context on this surface for each BeginScene.
+// The document outlives individual drawing contexts.
 function WritePDF(Closure, Data: Pointer; Count: Cardinal): Integer; cdecl;
 const
   WriteError = 11; // CAIRO_STATUS_WRITE_ERROR
@@ -148,7 +174,7 @@ begin
   inherited;
 end;
 
-function CreatePDFContext(UserData: Pointer; Writer: TFmuxPDFWriter; W, H: Single): Pointer; cdecl;
+function CreatePDFContext(UserData: Pointer; Writer: TPDFWriter; W, H: Single): Pointer; cdecl;
 var
   Doc: TCairoPDF;
 begin
@@ -219,15 +245,12 @@ begin
   end;
 end;
 
-procedure PDFContextNewPage(Context: Pointer); cdecl;
+procedure SetPrintGeometry(Context: Pointer; Scale, Left, Top: Double);
 begin
-  if not CairoPDFPage(Context) then
-    WlLogOnce('pdf-page', 'Could not write PDF page');
-end;
-
-procedure SetPrintLandscape(Context: Pointer; ShortEdge: Double);
-begin
-  C(Context).LandscapeEdge := ShortEdge;
+  C(Context).Scale := Scale;
+  C(Context).PrintLeft := Left;
+  C(Context).PrintTop := Top;
+  SetMatrix(Context, 1, 0, 0, 1, 0, 0);
 end;
 
 constructor TCairoContext.Create(Bits: Pointer; Width, Height, Stride: Integer; AScale: Double);
@@ -340,19 +363,8 @@ begin
   M.YX := M12 * S;
   M.XY := M21 * S;
   M.YY := M22 * S;
-  M.X0 := M31 * S;
-  M.Y0 := M32 * S;
-  if C(Context).LandscapeEdge > 0 then
-  begin
-    // TLinuxCanvas already rotates its printer matrix onto portrait paper.
-    // Undo that rotation when the PDF media box itself is landscape.
-    M.XX := M12;
-    M.XY := M22;
-    M.X0 := M32;
-    M.YX := -M11;
-    M.YY := -M21;
-    M.Y0 := C(Context).LandscapeEdge - M31;
-  end;
+  M.X0 := M31 * S + C(Context).PrintLeft;
+  M.Y0 := M32 * S + C(Context).PrintTop;
   Det := M.XX * M.YY - M.YX * M.XY;
   C(Context).Degenerate := IsNan(Det) or IsInfinite(Det) or (Abs(Det) < 1E-12) or IsNan(M.X0) or IsNan(M.Y0) or
     IsInfinite(M.X0) or IsInfinite(M.Y0);
@@ -363,9 +375,9 @@ end;
 procedure SetQuality(Context: Pointer; Quality: Integer); cdecl;
 begin
   case Quality of
-    FmuxCanvasQualityHighPerformance:
+    Ord(TCanvasQuality.HighPerformance):
       cairo_set_antialias(C(Context).Cr, CAIRO_ANTIALIAS_FAST);
-    FmuxCanvasQualityHighQuality:
+    Ord(TCanvasQuality.HighQuality):
       cairo_set_antialias(C(Context).Cr, CAIRO_ANTIALIAS_BEST);
   else
     cairo_set_antialias(C(Context).Cr, CAIRO_ANTIALIAS_DEFAULT);
@@ -376,7 +388,7 @@ procedure SetColor(Context: Pointer; Color: TAlphaColor); cdecl;
 begin
   cairo_set_source_rgba(C(Context).Cr, ((Color shr 16) and 255) / 255, ((Color shr 8) and 255) / 255,
     (Color and 255) / 255, (Color shr 24) / 255);
-  // TLinuxCanvas.ApplyFill/ApplyStroke already multiplied solid-color alpha by opacity.
+  // TLinuxCanvas already multiplied solid-color alpha by opacity.
   C(Context).AlphaInSource := True;
 end;
 
@@ -502,7 +514,7 @@ begin
     (Color and 255) / 255, (Color shr 24) / 255);
 end;
 
-procedure SetStops(Pattern: Pointer; Stops: PFmuxGradient; Count: Integer);
+procedure SetStops(Pattern: Pointer; Stops: PColorStop; Count: Integer);
 var
   I: Integer;
 begin
@@ -514,7 +526,7 @@ begin
   cairo_pattern_set_extend(Pattern, CAIRO_EXTEND_PAD);
 end;
 
-procedure SetGradient(Context: Pointer; P1, P2: TPointF; Stops: PFmuxGradient; Count: Integer); cdecl;
+procedure SetGradient(Context: Pointer; P1, P2: TPointF; Stops: PColorStop; Count: Integer); cdecl;
 var
   Pattern: Pointer;
 begin
@@ -528,12 +540,12 @@ begin
   end;
 end;
 
-procedure SetRadialGradient(Context: Pointer; Center, P1, P2: TPointF; Stops: PFmuxGradient; Count: Integer); cdecl;
+procedure SetRadialGradient(Context: Pointer; Center, P1, P2: TPointF; Stops: PColorStop; Count: Integer); cdecl;
 var
   Pattern: Pointer;
   M: TCairoMatrix;
   I: Integer;
-  Stop: PFmuxGradient;
+  Stop: PColorStop;
 begin
   // The ellipse inscribed in P1-P2 around Center; cairo's offset 0 is the center, FMX's is the edge.
   Pattern := cairo_pattern_create_radial(0, 0, 0, 0, 0, 1);
@@ -657,23 +669,21 @@ begin
   cairo_line_to(C(Context).Cr, P2.X, P2.Y);
 end;
 
-procedure AppendPath(Cr: Pointer; Pts: PFmuxPathPoint; Count: Integer);
+procedure AppendPath(Cr: Pointer; Pts: PCairoPathPoint; Count: Integer);
 var
   I: Integer;
-  P, Control1, Control2: PFmuxPathPoint;
+  P, Control1, Control2: PCairoPathPoint;
 begin
-  // FMUX's path array has a declared bound of 0; walk the Count points directly
-  // so this also works with range checking enabled.
   P := Pts;
   I := 0;
   while I < Count do
   begin
     case P.Kind of
-      TFmuxPathPointKind.MoveTo:
+      TPathPointKind.MoveTo:
         cairo_move_to(Cr, P.Point.X, P.Point.Y);
-      TFmuxPathPointKind.LineTo:
+      TPathPointKind.LineTo:
         cairo_line_to(Cr, P.Point.X, P.Point.Y);
-      TFmuxPathPointKind.CurveTo:
+      TPathPointKind.CurveTo:
         if Count - I >= 3 then
         begin
           Control1 := P;
@@ -684,7 +694,7 @@ begin
             P.Point.X, P.Point.Y);
           Inc(I, 2);
         end;
-      TFmuxPathPointKind.Close:
+      TPathPointKind.Close:
         cairo_close_path(Cr);
     end;
     Inc(P);
@@ -692,7 +702,7 @@ begin
   end;
 end;
 
-procedure Path(Context: Pointer; Pts: PFmuxPathPoint; Count: Integer); cdecl;
+procedure Path(Context: Pointer; Pts: PCairoPathPoint; Count: Integer); cdecl;
 begin
   cairo_new_path(C(Context).Cr);
   AppendPath(C(Context).Cr, Pts, Count);
@@ -844,7 +854,7 @@ begin
   end;
 end;
 
-function PtInPath(Pt: TPointF; Pts: PFmuxPathPoint; Count: Integer): Boolean; cdecl;
+function PtInPath(Pt: TPointF; Pts: PCairoPathPoint; Count: Integer): Boolean; cdecl;
 var
   Surface, Cr: Pointer;
 begin
@@ -964,101 +974,6 @@ const
   Weights: array[0..10] of Integer = (100, 200, 300, 350, 400, 500, 600, 700, 800, 900, 1000);
   Slants: array[0..2] of Integer = (0, PANGO_STYLE_ITALIC, PANGO_STYLE_OBLIQUE);
 
-type
-  // FMX chooses the first layout registered for an exact canvas class.
-  // Keep the native canvas implementation and give it a distinct layout key.
-  TFireLinuxCanvas = class(TLinuxCanvas);
-
-  TFireLinuxTextLayout = class(TLinuxTextLayout)
-  private
-    procedure DrawGPU(const Canvas: TCanvas);
-  protected
-    procedure DoRenderLayout; override;
-    procedure DoDrawLayout(const ACanvas: TCanvas); override;
-  end;
-
-var
-  PreviousInit: TProcedure;
-  RegisteredGPU: Boolean;
-
-threadvar
-  PendingLayout: TTextLayout;
-
-procedure InitializeCairoLayout;
-var
-  CanvasService: IFMXCanvasService;
-  WindowService: IFMXWindowService;
-begin
-  if Assigned(PreviousInit) then
-    PreviousInit;
-  // Only install for FMXLinux's built-in service. Skia and third-party
-  // canvas services register their own canvas and text layout together.
-  if TPlatformServices.Current.SupportsPlatformService(IFMXCanvasService, CanvasService) and
-    TPlatformServices.Current.SupportsPlatformService(IFMXWindowService, WindowService) and
-    ((CanvasService as TObject) = (WindowService as TObject)) then
-  begin
-    TCanvasManager.RegisterCanvas(TFireLinuxCanvas, True, True);
-    if not RegisteredGPU and SameText(GetEnvironmentVariable('FIRELINUX_CANVAS').Trim, 'vulkan') and
-      (TContextManager.DefaultContextClass = TVulkanContext) then
-    begin
-      RegisterVulkanCanvas;
-      RegisteredGPU := True;
-      TTextLayoutManager.RegisterTextLayout(TFireLinuxTextLayout, TCanvasManager.DefaultCanvas);
-      WlLog(TWlLogLevel.Debug, '2D canvas: Vulkan, Pango');
-    end;
-    TTextLayoutManager.RegisterTextLayout(TFireLinuxTextLayout, TFireLinuxCanvas);
-  end;
-end;
-
-procedure TFireLinuxTextLayout.DoRenderLayout;
-var
-  Previous: TTextLayout;
-begin
-  // The FMUX ABI passes only a single font. Supply ranges during the
-  // synchronous CreateText call, before TLinuxTextLayout caches extents.
-  if AttributesCount = 0 then
-  begin
-    inherited;
-    Exit;
-  end;
-  Previous := PendingLayout;
-  PendingLayout := Self;
-  try
-    inherited;
-  finally
-    PendingLayout := Previous;
-  end;
-end;
-
-procedure TFireLinuxTextLayout.DoDrawLayout(const ACanvas: TCanvas);
-var
-  Saved: Single;
-begin
-  if (Layout = nil) or (Opacity <= 0) then
-    Exit;
-  if ACanvas is TCustomCanvasGpu then
-  begin
-    DrawGPU(ACanvas);
-    Exit;
-  end;
-  if (AttributesCount = 0) or (Opacity >= 1) then
-  begin
-    inherited;
-    Exit;
-  end;
-  // Pango overrides Cairo's source for coloured runs. Fade the clipped
-  // layout as one group so default and attributed glyphs fade equally.
-  Saved := Opacity;
-  TCairoText(Layout).GroupOpacity := Saved;
-  Opacity := 1;
-  try
-    inherited;
-  finally
-    Opacity := Saved;
-    TCairoText(Layout).GroupOpacity := 1;
-  end;
-end;
-
 procedure SetFontDescription(Desc: Pointer; const Family: string; Size: Single; Weight, Slant: Integer);
 var
   Name: UTF8String;
@@ -1118,7 +1033,7 @@ begin
   end;
 end;
 
-function CreateText(Text: PChar; var Font: TFmuxFont; Width, Height: Single; Align, Trimming: Integer; WordWrap: Boolean): Pointer; cdecl;
+function CreateText(const Source: TTextLayout; Width, Height: Single): Pointer;
 const
   // FMX: center/leading/trailing; Pango: left/center/right.
   Alignments: array[0..2] of Integer = (PANGO_ALIGN_CENTER, PANGO_ALIGN_LEFT, PANGO_ALIGN_RIGHT);
@@ -1127,14 +1042,14 @@ var
   Surface, Cr, Desc, Attrs, Options: Pointer;
 begin
   LoadGraphicsLibraries;
+  var Font := Source.Font;
   T := TCairoText.Create;
-  T.GroupOpacity := 1;
   Surface := cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
   Cr := cairo_create(Surface);
   try
     try
-      T.Decorated := Font.Underline or Font.Strikeout or (PendingLayout <> nil);
-      T.SetText(string(Text));
+      T.Decorated := (TFontStyle.fsUnderline in Font.StyleExt.SimpleStyle) or (TFontStyle.fsStrikeout in Font.StyleExt.SimpleStyle) or (Source.AttributesCount > 0);
+      T.SetText(Source.Text);
       T.Layout := pango_cairo_create_layout(Cr);
       // Grayscale antialiasing: subpixel (fontconfig's rgba) leaves colored fringes on transparent bitmaps, and a
       // Wayland client does not know the subpixel order of where its pixels end up.
@@ -1148,36 +1063,37 @@ begin
       pango_layout_context_changed(T.Layout);
       Desc := pango_font_description_new;
       try
-        SetFontDescription(Desc, string(Font.Family), Font.Size, Font.Weight, Font.Slant);
+        SetFontDescription(Desc, string(Font.Family), Font.Size, Ord(Font.StyleExt.Weight), Ord(Font.StyleExt.Slant));
+        pango_font_description_set_stretch(Desc, Ord(Font.StyleExt.Stretch));
         pango_layout_set_font_description(T.Layout, Desc);
       finally
         pango_font_description_free(Desc);
       end;
       pango_layout_set_text(T.Layout, PAnsiChar(T.Utf8), System.Length(T.Utf8));
-      if WordWrap or (Trimming <> 0) then
+      if Source.WordWrap or (Source.Trimming <> TTextTrimming.None) then
       begin
         pango_layout_set_width(T.Layout, Round(Min(Max(0, Width) * PANGO_SCALE, MaxInt)));
         pango_layout_set_wrap(T.Layout, PANGO_WRAP_WORD_CHAR); // word-char fallback for long words
-        pango_layout_set_alignment(T.Layout, Alignments[EnsureRange(Align, 0, 2)]);
+        pango_layout_set_alignment(T.Layout, Alignments[Ord(Source.HorizontalAlign)]);
       end
       else
         pango_layout_set_width(T.Layout, -1); // FMX computes the alignment offset itself
-      if Trimming <> 0 then
+      if Source.Trimming <> TTextTrimming.None then
       begin
         pango_layout_set_ellipsize(T.Layout, PANGO_ELLIPSIZE_END);
-        if WordWrap then
+        if Source.WordWrap then
           pango_layout_set_height(T.Layout, Round(Min(Max(1, Height) * PANGO_SCALE, MaxInt)))
         else
           pango_layout_set_height(T.Layout, -1); // at most one line
       end;
       Attrs := pango_attr_list_new;
       try
-        if Font.Underline then
+        if (TFontStyle.fsUnderline in Font.StyleExt.SimpleStyle) then
           pango_attr_list_insert(Attrs, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
-        if Font.Strikeout then
+        if (TFontStyle.fsStrikeout in Font.StyleExt.SimpleStyle) then
           pango_attr_list_insert(Attrs, pango_attr_strikethrough_new(1));
-        if PendingLayout <> nil then
-          ApplyTextRanges(T, Attrs, PendingLayout);
+        if Source.AttributesCount > 0 then
+          ApplyTextRanges(T, Attrs, Source);
         pango_layout_set_attributes(T.Layout, Attrs);
       finally
         pango_attr_list_unref(Attrs);
@@ -1198,17 +1114,17 @@ begin
   TCairoText(Layout).Free;
 end;
 
-procedure DrawText(Context, Layout: Pointer; X, Y: Single); cdecl;
+procedure DrawText(Context, Layout: Pointer; X, Y, Opacity: Single);
 begin
   if (Layout = nil) or C(Context).Degenerate then
     Exit;
   cairo_move_to(C(Context).Cr, X, Y);
-  if TCairoText(Layout).GroupOpacity < 1 then
+  if Opacity < 1 then
   begin
     cairo_push_group(C(Context).Cr);
     pango_cairo_show_layout(C(Context).Cr, TCairoText(Layout).Layout);
     cairo_pop_group_to_source(C(Context).Cr);
-    cairo_paint_with_alpha(C(Context).Cr, TCairoText(Layout).GroupOpacity);
+    cairo_paint_with_alpha(C(Context).Cr, Opacity);
   end
   else
     pango_cairo_show_layout(C(Context).Cr, TCairoText(Layout).Layout);
@@ -1443,7 +1359,8 @@ begin
   Result := True;
 end;
 
-procedure TFireLinuxTextLayout.DrawGPU(const Canvas: TCanvas);
+procedure DrawGPUText(const Canvas: TCanvas; Layout: Pointer; const Origin, TopLeft, MaxSize: TPointF;
+  Color: TAlphaColor; Opacity: Single);
 var
   T: TCairoText;
   Ink: TPangoRectangle;
@@ -1454,21 +1371,8 @@ var
 begin
   T := TCairoText(Layout);
   S := Max(1.0, Canvas.Scale);
-  X := 0;
-  Y := 0;
-  if not WordWrap and (Trimming = TTextTrimming.None) then
-    case HorizontalAlign of
-      TTextAlign.Center:
-        X := (MaxSize.X - TextWidth) / 2;
-      TTextAlign.Trailing:
-        X := MaxSize.X - TextWidth;
-    end;
-  case VerticalAlign of
-    TTextAlign.Center:
-      Y := (MaxSize.Y - TextHeight) / 2;
-    TTextAlign.Trailing:
-      Y := MaxSize.Y - TextHeight;
-  end;
+  X := Origin.X - TopLeft.X;
+  Y := Origin.Y - TopLeft.Y;
   if not T.Decorated and (TCustomCanvasGpu(Canvas).Context is TVulkanContext) then
   begin
     if GlyphAtlas = nil then
@@ -1503,7 +1407,7 @@ begin
       Context := CreateCairoFrame(D.Data, T.Sprite.Width, T.Sprite.Height, D.Pitch, S);
       try
         SetColor(Context, Color);
-        DrawText(Context, T, -B.Left / S, -B.Top / S);
+        DrawText(Context, T, -B.Left / S, -B.Top / S, 1);
       finally
         DestroyCairoFrame(Context);
       end;
@@ -1560,6 +1464,13 @@ begin
     Exit;
   T := TCairoText(Layout);
   Previous := nil;
+  if (Count = 0) and (Pos <= Length(T.Text)) then
+  begin
+    // Pango knows the final visual line and the leading edge of RTL glyphs.
+    pango_layout_index_to_pos(T.Layout, T.ByteIndex(Pos), @R);
+    Region^ := RectF(R.X / PANGO_SCALE, R.Y / PANGO_SCALE, R.X / PANGO_SCALE, (R.Y + R.Height) / PANGO_SCALE);
+    Exit(1);
+  end;
   Count := Max(0, Min(Count, System.Length(T.Text) - Pos));
   for I := 0 to Count - 1 do
   begin
@@ -1581,13 +1492,13 @@ begin
   end;
 end;
 
-function TextToPath(Layout: Pointer; Pts: PFmuxPathPoint; Count: Integer): Integer; cdecl;
+function TextToPath(Layout: Pointer; Pts: PCairoPathPoint; Count: Integer): Integer; cdecl;
 var
   Surface, Cr: Pointer;
   PathData: PCairoPath;
   Item, Point: PCairoPathData;
   I, J, N: Integer;
-  Kind: TFmuxPathPointKind;
+  Kind: TPathPointKind;
 begin
   Result := 0;
   if Layout = nil then
@@ -1604,13 +1515,13 @@ begin
       Item := PCairoPathData(PByte(PathData.Data) + I * SizeOf(TCairoPathData));
       case Item.Kind of
         CAIRO_PATH_MOVE_TO:
-          Kind := TFmuxPathPointKind.MoveTo;
+          Kind := TPathPointKind.MoveTo;
         CAIRO_PATH_LINE_TO:
-          Kind := TFmuxPathPointKind.LineTo;
+          Kind := TPathPointKind.LineTo;
         CAIRO_PATH_CURVE_TO:
-          Kind := TFmuxPathPointKind.CurveTo;
+          Kind := TPathPointKind.CurveTo;
       else
-        Kind := TFmuxPathPointKind.Close;
+        Kind := TPathPointKind.Close;
       end;
       N := Max(1, Item.Length - 1);
       for J := 0 to N - 1 do
@@ -1653,7 +1564,7 @@ begin
     gdk_pixbuf_loader_set_size(Loader, 1, 1);
 end;
 
-function LoadBitmap(ReadFunc: TFmuxReadFunc; Param: Pointer; var W, H: Integer; var Bits: Pointer; MaxPixels: Integer): Pointer;
+function LoadBitmap(ReadFunc: TStreamTransfer; Param: Pointer; var W, H: Integer; var Bits: Pointer; MaxPixels: Integer): Pointer;
 var
   Loader, Pixbuf, Err: Pointer;
   Buffer: array[0..65535] of Byte;
@@ -1702,7 +1613,7 @@ begin
     H := gdk_pixbuf_get_height(Pixbuf);
     if (MaxPixels > 0) and (Int64(W) * H > MaxPixels) then
       Exit;
-    B := FmuxBitmapCreate(W, H, nil);
+    B := BitmapCreate(W, H, nil);
     Stride := gdk_pixbuf_get_rowstride(Pixbuf);
     Channels := gdk_pixbuf_get_n_channels(Pixbuf);
     for Y := 0 to H - 1 do
@@ -1728,19 +1639,14 @@ begin
     if not Closed then
       gdk_pixbuf_loader_close(Loader, nil);
     if (Result = nil) and (B <> nil) then
-      FmuxBitmapDestroy(B);
+      BitmapDestroy(B);
     if Err <> nil then
       g_error_free(Err);
     g_object_unref(Loader);
   end;
 end;
 
-function BitmapLoad(ReadFunc: TFmuxReadFunc; Param: Pointer; var W, H: Integer; var Bits: Pointer): Pointer; cdecl;
-begin
-  Result := LoadBitmap(ReadFunc, Param, W, H, Bits, 0);
-end;
-
-function BitmapSave(WriteFunc: TFmuxReadFunc; Param: Pointer; W, H: Integer; Bits: Pointer; Extension: PChar): Boolean; cdecl;
+function BitmapSave(WriteFunc: TStreamTransfer; Param: Pointer; W, H: Integer; Bits: Pointer; Extension: PChar): Boolean; cdecl;
 var
   Pixbuf, Buffer, Err: Pointer;
   Size, Offset: NativeUInt;
@@ -1757,7 +1663,9 @@ begin
   FormatName := UTF8String(LowerCase(string(Extension)).TrimLeft(['.']));
   if FormatName = 'jpg' then
     FormatName := 'jpeg';
-  Pixbuf := gdk_pixbuf_new(GDK_COLORSPACE_RGB, 1, 8, W, H);
+  // JPEG has no alpha channel. Some GdkPixbuf writers (including glycin) reject RGBA input.
+  var HasAlpha := FormatName <> 'jpeg';
+  Pixbuf := gdk_pixbuf_new(GDK_COLORSPACE_RGB, Ord(HasAlpha), 8, W, H);
   if Pixbuf = nil then
     Exit;
   Buffer := nil;
@@ -1784,9 +1692,10 @@ begin
           PByte(Dst + 1)^ := Min(255, (((Color shr 8) and 255) * 255 + A div 2) div A);
           PByte(Dst + 2)^ := Min(255, ((Color and 255) * 255 + A div 2) div A);
         end;
-        PByte(Dst + 3)^ := A;
+        if HasAlpha then
+          PByte(Dst + 3)^ := A;
         Inc(Src);
-        Inc(Dst, 4);
+        Inc(Dst, 3 + Ord(HasAlpha));
       end;
     end;
     if gdk_pixbuf_save_to_bufferv(Pixbuf, @Buffer, @Size, PAnsiChar(FormatName), nil, nil, @Err) = 0 then
@@ -1817,7 +1726,7 @@ type
     MaxBytes: Integer;
   end;
 
-function WriteBitmapBytes(Param, Data: Pointer; Size: LongWord): Integer; cdecl;
+function WriteBitmapBytes(Param, Data: Pointer; Size: Cardinal): Integer; cdecl;
 var
   Writer: PBitmapBufferWriter;
 begin
@@ -1828,7 +1737,7 @@ begin
   Result := 0;
 end;
 
-function ReadBitmapBytes(Param, Data: Pointer; Size: LongWord): Integer; cdecl;
+function ReadBitmapBytes(Param, Data: Pointer; Size: Cardinal): Integer; cdecl;
 var
   Stream: TBytesStream;
 begin
@@ -1877,65 +1786,15 @@ begin
       SetLength(Pixels, NativeInt(W) * H * 4);
       Move(Bits^, Pixels[0], Length(Pixels));
     finally
-      FmuxBitmapDestroy(Bitmap);
+      BitmapDestroy(Bitmap);
     end;
   finally
     Stream.Free;
   end;
 end;
 
-procedure AssignCairoApi;
-begin
-  FMUX.Api.FmuxCreatePDFContext := CreatePDFContext;
-  FMUX.Api.FmuxDestroyPDFContext := DestroyPDFContext;
-  FMUX.Api.FmuxPDFContextNewPage := PDFContextNewPage;
-  FMUX.Api.FmuxCreateContext := CreateContext;
-  FMUX.Api.FmuxDestroyContext := DestroyCairoFrame;
-  FMUX.Api.FmuxSave := Save;
-  FMUX.Api.FmuxRestore := Restore;
-  FMUX.Api.FmuxSetClipRects := SetClipRects;
-  FMUX.Api.FmuxIntersectClipRect := IntersectClip;
-  FMUX.Api.FmuxExcludeClipRect := ExcludeClip;
-  FMUX.Api.FmuxCanvasSetMatrix := SetMatrix;
-  FMUX.Api.FmuxCanvasSetQuality := SetQuality;
-  FMUX.Api.FmuxCanvasClear := Clear;
-  FMUX.Api.FmuxCanvasClearRect := ClearRect;
-  FMUX.Api.FmuxCanvasSetFillColor := SetColor;
-  FMUX.Api.FmuxCanvasSetFillGradient := SetGradient;
-  FMUX.Api.FmuxCanvasSetFillRadialGradient := SetRadialGradient;
-  FMUX.Api.FmuxCanvasSetFillBitmap := SetBitmap;
-  FMUX.Api.FmuxCanvasRect := RectPath;
-  FMUX.Api.FmuxCanvasEllipse := EllipsePath;
-  FMUX.Api.FmuxCanvasLine := LinePath;
-  FMUX.Api.FmuxCanvasPath := Path;
-  FMUX.Api.FmuxCanvasFill := Fill;
-  FMUX.Api.FmuxCanvasStroke := Stroke;
-  FMUX.Api.FmuxCanvasPtInPath := PtInPath;
-  FMUX.Api.FmuxCanvasSetStrokeWidth := SetStrokeWidth;
-  FMUX.Api.FmuxCanvasSetStrokeCap := SetStrokeCap;
-  FMUX.Api.FmuxCanvasSetStrokeJoin := SetStrokeJoin;
-  FMUX.Api.FmuxCanvasSetStrokeDash := SetStrokeDash;
-  FMUX.Api.FmuxCreateTextLayout := CreateText;
-  FMUX.Api.FmuxDestroyTextLayout := DestroyText;
-  FMUX.Api.FmuxDrawTextLayout := DrawText;
-  FMUX.Api.FmuxGetTextLayoutRect := GetTextRect;
-  FMUX.Api.FmuxLayoutPositionAtPoint := PositionAtPoint;
-  FMUX.Api.FmuxLayoutMeasureRange := MeasureRange;
-  FMUX.Api.FmuxLayoutToPath := TextToPath;
-  FMUX.Api.FmuxBitmapLoad := BitmapLoad;
-  FMUX.Api.FmuxBitmapSave := BitmapSave;
-end;
-
 initialization
-  PreviousInit := TProcedure(InitProc);
-  InitProc := @InitializeCairoLayout;
-
 finalization
   FreeAndNil(GlyphAtlas);
-  if RegisteredGPU then
-    FMX.Canvas.GPU.UnregisterCanvasClasses;
-  if InitProc = @InitializeCairoLayout then
-    InitProc := @PreviousInit;
 
 end.
-

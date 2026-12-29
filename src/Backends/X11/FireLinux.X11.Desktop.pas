@@ -31,7 +31,7 @@ function SendKey(Key: Cardinal; Ch: Char; State: Integer; Down: Boolean): Boolea
 implementation
 
 uses
-  System.Math, System.SysUtils, FMUX.Api, FireLinux.Cairo, FireLinux.Desktop,
+  System.Math, System.SysUtils, FireLinux.Backend, FireLinux.Bitmaps, FireLinux.Cairo, FireLinux.Desktop,
   FireLinux.Keys, FireLinux.Xkb;
 
 type
@@ -159,7 +159,7 @@ begin
       (Image.RedMask = $FF0000) and (Image.GreenMask = $FF00) and (Image.BlueMask = $FF);
     if (Image.Data = nil) or (Image.RedMask = 0) or (not Fast and not Assigned(GetPixel)) then
       Exit;
-    B := FmuxBitmapCreate(W, H, nil);
+    B := BitmapCreate(W, H, nil);
     Dest := B.Data;
     for Y := 0 to Integer(H) - 1 do
     begin
@@ -260,7 +260,7 @@ begin
       Exit;
     end;
     try
-      B := FmuxBitmapCreate(R.Width, R.Height, nil);
+      B := BitmapCreate(R.Width, R.Height, nil);
     except
       SkipWords(Display, R.Words);
       raise;

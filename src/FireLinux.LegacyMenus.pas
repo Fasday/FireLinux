@@ -4,11 +4,11 @@ unit FireLinux.LegacyMenus;
 interface
 
 uses
-  FMUX.Api;
+  FireLinux.Backend, FireLinux.Api;
 
 procedure AssignLegacyMenuApi;
 
-procedure RegisterMenuWindow(Wnd: Pointer; const Info: TFmuxCreateStruct);
+procedure RegisterMenuWindow(Wnd: Pointer; const Info: TWindowBinding);
 
 procedure UnregisterMenuWindow(Wnd: Pointer);
 
@@ -43,7 +43,6 @@ type
 
   TLegacyWindow = class
     Data: Pointer;
-    MenuAdded: TFmuxMenuAdded;
     Main: TLegacyMenu;
     Handles: TList<Pointer>;
     procedure Refresh(Structural: Boolean);
@@ -148,7 +147,7 @@ begin
   inherited;
 end;
 
-procedure RegisterMenuWindow(Wnd: Pointer; const Info: TFmuxCreateStruct);
+procedure RegisterMenuWindow(Wnd: Pointer; const Info: TWindowBinding);
 var
   Window: TLegacyWindow;
 begin
@@ -157,7 +156,6 @@ begin
   Window := TLegacyWindow.Create;
   Window.Handles := TList<Pointer>.Create;
   Window.Data := Info.Data;
-  Window.MenuAdded := Info.MenuAdded;
   Windows.Add(Wnd, Window);
 end;
 
@@ -191,8 +189,6 @@ begin
   Result := CreateMenu(Wnd);
   Window.Main := TLegacyMenu(Lookup(Result));
   Window.Refresh(True);
-  if Assigned(Window.MenuAdded) then
-    Window.MenuAdded(Window.Data);
 end;
 
 function CreateMenuItem(Info: PFmuxMenuItem): Pointer; cdecl;
@@ -290,12 +286,12 @@ end;
 
 procedure AssignLegacyMenuApi;
 begin
-  FMUX.Api.FmuxCreateMainMenu := CreateMainMenu;
-  FMUX.Api.FmuxCreateMenu := CreateMenu;
-  FMUX.Api.FmuxCreateMenuItem := CreateMenuItem;
-  FMUX.Api.FmuxMenuAddItem := MenuAddItem;
-  FMUX.Api.FmuxSetSubmenu := SetSubmenu;
-  FMUX.Api.FmuxUpdateMenuItem := UpdateMenuItem;
+  FireLinux.Api.FmuxCreateMainMenu := CreateMainMenu;
+  FireLinux.Api.FmuxCreateMenu := CreateMenu;
+  FireLinux.Api.FmuxCreateMenuItem := CreateMenuItem;
+  FireLinux.Api.FmuxMenuAddItem := MenuAddItem;
+  FireLinux.Api.FmuxSetSubmenu := SetSubmenu;
+  FireLinux.Api.FmuxUpdateMenuItem := UpdateMenuItem;
 end;
 
 initialization

@@ -35,7 +35,7 @@ procedure CreateWSIDevice(Physical: VkPhysicalDevice; var Info: VkDeviceCreateIn
 implementation
 
 uses
-  System.SysUtils, System.Math, Posix.Dlfcn, FMUX.Api, FireLinux.Log,
+  System.SysUtils, System.Math, Posix.Dlfcn, FireLinux.Backend, FireLinux.Log,
   FireLinux.VulkanDevice;
 
 type
@@ -111,7 +111,7 @@ var
 begin
   Result := False;
   Names[0] := 'VK_KHR_surface';
-  if IsWayland() then
+  if Driver.IsWayland then
     Names[1] := 'VK_KHR_wayland_surface'
   else
     Names[1] := 'VK_KHR_xlib_surface';
@@ -134,7 +134,7 @@ begin
   dlclose(Lib);
   if not Assigned(GetProc) then
     Exit;
-  if IsWayland() then
+  if Driver.IsWayland then
     @CreateSurface := GetProc(Instance, 'vkCreateWaylandSurfaceKHR')
   else
     @CreateSurface := GetProc(Instance, 'vkCreateXlibSurfaceKHR');
@@ -189,7 +189,7 @@ begin
   if not D.WSI then
     raise Exception.Create('Vulkan surface extensions unavailable');
   Info := Default(TSurfaceInfo);
-  if IsWayland() then
+  if Driver.IsWayland then
     Info.Kind := VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR
   else
     Info.Kind := VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;

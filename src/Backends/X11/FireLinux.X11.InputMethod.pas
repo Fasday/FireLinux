@@ -3,7 +3,7 @@
 interface
 
 uses
-  System.Types, FMX.Text, FMUX.Api, FireLinux.X11.Xlib, FireLinux.X11.IBus;
+  System.Types, FMX.Text, FireLinux.Backend, FireLinux.X11.Xlib, FireLinux.X11.IBus;
 
 type
   TXImeFormatProc = procedure(Data: Pointer; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
@@ -15,7 +15,7 @@ type
     FDisplay, FMethod, FContext, FFontSet: Pointer;
     FWindow, FStyle: TXID;
     FData: Pointer;
-    FStart, FChange, FCommit: TFmuxImeCommitProc;
+    FStart, FChange, FCommit: TPreeditCallback;
     FFormat: TXImeFormatProc;
     FForwardKey: TXImeForwardKey;
     FIBus: TIBusContext;
@@ -43,7 +43,7 @@ type
   public
     constructor Create(Display: Pointer; ForwardKey: TXImeForwardKey = nil);
     destructor Destroy; override;
-    procedure Enter(Window: TXID; StartProc, ChangeProc, CommitProc: TFmuxImeCommitProc; Data: Pointer; const Spot: TPoint; FormatProc: TXImeFormatProc = nil);
+    procedure Enter(Window: TXID; StartProc, ChangeProc, CommitProc: TPreeditCallback; Data: Pointer; const Spot: TPoint; FormatProc: TXImeFormatProc = nil);
     procedure Leave(Window: TXID);
     procedure Focus(Window: TXID);
     procedure SetSpot(const Spot: TPoint);
@@ -475,7 +475,7 @@ begin
   FStyle := 0;
 end;
 
-procedure TXInputMethod.Enter(Window: TXID; StartProc, ChangeProc, CommitProc: TFmuxImeCommitProc; Data: Pointer; const Spot: TPoint; FormatProc: TXImeFormatProc);
+procedure TXInputMethod.Enter(Window: TXID; StartProc, ChangeProc, CommitProc: TPreeditCallback; Data: Pointer; const Spot: TPoint; FormatProc: TXImeFormatProc);
 begin
   Leave(FWindow);
   if (Window = 0) or (Data = nil) then

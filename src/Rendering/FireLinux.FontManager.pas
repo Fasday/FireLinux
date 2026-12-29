@@ -3,12 +3,16 @@
 interface
 
 procedure AssignFontApi;
+function GetFontName(Index: Integer): PChar; cdecl;
+function GetFontCount: Integer; cdecl;
+function AddCustomFont(FileName: PChar): Integer; cdecl;
+function AddCustomFontFromData(Data: Pointer; Len: Integer): Integer; cdecl;
 
 implementation
 
 uses
   System.Classes, System.Hash, System.SysUtils, System.Types, System.UITypes,
-  FMX.FontManager, FMX.FontManager.Linux, FMX.Platform, FMUX.Api,
+  FMX.FontManager, FMX.Platform, FireLinux.Api,
   FireLinux.CairoApi, FireLinux.Posix, FireLinux.SystemFont;
 
 type
@@ -30,7 +34,6 @@ type
 var
   GFontNames, GCustomFontNames: TArray<string>;
   GRegisteredFonts: TArray<TRegisteredFont>;
-  GPreviousInit: TProcedure;
 
 function GetFontCount: Integer; cdecl;
 var
@@ -221,34 +224,13 @@ begin
   Result := Length(GCustomFontNames);
 end;
 
-procedure InstallFontManager;
-var
-  Services: TPlatformServices;
-  Current: IFMXFontManagerService;
-begin
-  Services := TPlatformServices.Current;
-  // The standard Linux service inserts each successful file into a dictionary keyed by family.
-  if Services.SupportsPlatformService(IFMXFontManagerService, Current) and
-    (Current is TLinuxFontManager) then
-  begin
-    Services.RemovePlatformService(IFMXFontManagerService);
-    Services.AddPlatformService(IFMXFontManagerService, TFireLinuxFontManager.Create);
-  end;
-end;
-
-procedure InitializeFontManager;
-begin
-  InstallFontManager;
-  if Assigned(GPreviousInit) then
-    GPreviousInit;
-end;
-
 procedure AssignFontApi;
 begin
-  FMUX.Api.FmuxGetFontCount := GetFontCount;
-  FMUX.Api.FmuxGetFontName := GetFontName;
-  FMUX.Api.FmuxAddCustomFont := AddCustomFont;
-  FMUX.Api.FmuxAddCustomFontFromData := AddCustomFontFromData;
+  TPlatformServices.Current.AddPlatformService(IFMXFontManagerService, TFireLinuxFontManager.Create);
+  FireLinux.Api.FmuxGetFontCount := GetFontCount;
+  FireLinux.Api.FmuxGetFontName := GetFontName;
+  FireLinux.Api.FmuxAddCustomFont := AddCustomFont;
+  FireLinux.Api.FmuxAddCustomFontFromData := AddCustomFontFromData;
 end;
 
 procedure CloseCustomFontFiles;
@@ -264,14 +246,7 @@ begin
 end;
 
 initialization
-  InstallFontManager;
-  // The FMUX dependency cycle may initialize this unit before FMX registers its core services.
-  GPreviousInit := TProcedure(InitProc);
-  InitProc := @InitializeFontManager;
-
 finalization
-  if InitProc = @InitializeFontManager then
-    InitProc := @GPreviousInit;
   CloseCustomFontFiles;
 
 end.

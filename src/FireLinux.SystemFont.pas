@@ -16,7 +16,7 @@ uses
   FMX.Graphics;
 
 type
-  /// <summary>IFMXSystemFontService of FireLinux (registered in FmuxInit).</summary>
+  /// <summary>Desktop font settings for IFMXSystemFontService.</summary>
   TSystemFontService = class(TInterfacedObject, IFMXSystemFontService)
   private
     FResolved: Boolean;

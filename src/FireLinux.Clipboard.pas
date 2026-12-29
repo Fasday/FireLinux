@@ -28,10 +28,20 @@ function FindClipboardItem(const Items: TClipboardItems; const Mime: string): In
 
 procedure AssignClipboardApi(AvailableFormats: TClipboardFormats; ReadFormat: TClipboardRead; WriteFormats: TClipboardWrite);
 
+function ReadClipboard(const Mime: string; out Bytes: TBytes): Boolean;
+procedure WriteClipboard(const Mime: string; const Bytes: TBytes);
+function HasText: Boolean;
+function GetText: string;
+procedure SetText(const Value: string);
+function HasImage: Boolean;
+function ReadImage(out Width, Height: Integer; out Pixels: TBytes): Boolean;
+procedure SetImage(Data: Pointer; W, H: Integer);
+function HasCustom(const Format: string): Boolean;
+
 implementation
 
 uses
-  System.Classes, FMUX.Api, FireLinux.Cairo;
+  System.Classes, FireLinux.Api, FireLinux.Cairo;
 
 const
   ImageFormats: array[0..7] of string = ('image/png', 'image/jpeg', 'image/bmp', 'image/x-bmp',
@@ -42,10 +52,6 @@ var
   GAvailableFormats: TClipboardFormats;
   GReadFormat: TClipboardRead;
   GWriteFormats: TClipboardWrite;
-  GText: string;
-  GCustomMime: string;
-  GCustomBytes, GImagePixels: TBytes;
-  GImageWidth, GImageHeight: Integer;
 
 function FindClipboardItem(const Items: TClipboardItems; const Mime: string): Integer;
 begin
@@ -123,32 +129,28 @@ begin
   end;
 end;
 
-function HasText: Boolean; cdecl;
+function HasText: Boolean;
 begin
   Result := Length(GAvailableFormats(ClipboardTextFormats)) > 0;
 end;
 
-function GetText: PChar; cdecl;
+function GetText: string;
 var
   Mime: string;
   Bytes: TBytes;
 begin
-  GText := '';
   for Mime in GAvailableFormats(ClipboardTextFormats) do
     if GReadFormat(Mime, Bytes) then
-    begin
-      GText := DecodeText(Mime, Bytes);
-      Break;
-    end;
-  Result := PChar(GText);
+      Exit(DecodeText(Mime, Bytes));
+  Result := '';
 end;
 
-procedure SetText(Value: PChar); cdecl;
+procedure SetText(const Value: string);
 var
   Items: TClipboardItems;
   Bytes: TBytes;
 begin
-  Bytes := TEncoding.UTF8.GetBytes(string(Value));
+  Bytes := TEncoding.UTF8.GetBytes(Value);
   if Length(Bytes) > ClipboardMaxBytes then
     Exit;
   AddFormat(Items, ClipboardTextFormats[0], Bytes);
@@ -156,41 +158,23 @@ begin
   GWriteFormats(Items);
 end;
 
-function HasImage: Boolean; cdecl;
+function HasImage: Boolean;
 begin
   Result := Length(GAvailableFormats(ImageFormats)) > 0;
 end;
 
-procedure GetImage(Data: Pointer; var W, H: Integer); cdecl;
+function ReadImage(out Width, Height: Integer; out Pixels: TBytes): Boolean;
 var
   Mime: string;
   Bytes: TBytes;
 begin
-  if Data = nil then
-  begin
-    GImageWidth := 0;
-    GImageHeight := 0;
-    GImagePixels := nil;
-    for Mime in GAvailableFormats(ImageFormats) do
-      if GReadFormat(Mime, Bytes) and
-        DecodeBitmapBytes(Bytes, MaxImagePixels, GImageWidth, GImageHeight, GImagePixels) then
-        Break;
-    W := GImageWidth;
-    H := GImageHeight;
-    Exit;
-  end;
-  // The FMX caller allocates its buffer using the preceding size query.
-  if (W = GImageWidth) and (H = GImageHeight) and (Length(GImagePixels) > 0) then
-    Move(GImagePixels[0], Data^, Length(GImagePixels))
-  else
-  begin
-    W := 0;
-    H := 0;
-  end;
-  GImagePixels := nil;
+  for Mime in GAvailableFormats(ImageFormats) do
+    if GReadFormat(Mime, Bytes) and DecodeBitmapBytes(Bytes, MaxImagePixels, Width, Height, Pixels) then
+      Exit(True);
+  Result := False;
 end;
 
-procedure SetImage(Data: Pointer; W, H: Integer); cdecl;
+procedure SetImage(Data: Pointer; W, H: Integer);
 var
   Items: TClipboardItems;
   Bytes: TBytes;
@@ -204,32 +188,14 @@ begin
   end;
 end;
 
-function HasCustom(Format: PChar): Boolean; cdecl;
+function HasCustom(const Format: string): Boolean;
 begin
-  Result := (Format <> nil) and (Format^ <> #0) and (Length(GAvailableFormats([string(Format)])) > 0);
+  Result := (Format <> '') and (Length(GAvailableFormats([Format])) > 0);
 end;
 
-procedure GetCustom(Format: PChar; Data: Pointer; var Size: Integer); cdecl;
+function ReadClipboard(const Mime: string; out Bytes: TBytes): Boolean;
 begin
-  if Data = nil then
-  begin
-    GCustomMime := string(Format);
-    GCustomBytes := nil;
-    if (GCustomMime <> '') and not GReadFormat(GCustomMime, GCustomBytes) then
-      GCustomBytes := nil;
-    Size := Length(GCustomBytes);
-    Exit;
-  end;
-  if (GCustomMime = string(Format)) and (Size >= Length(GCustomBytes)) then
-  begin
-    Size := Length(GCustomBytes);
-    if Size > 0 then
-      Move(GCustomBytes[0], Data^, Size);
-  end
-  else
-    Size := 0;
-  GCustomBytes := nil;
-  GCustomMime := '';
+  Result := GReadFormat(Mime, Bytes);
 end;
 
 function AddCustom(var Items: TClipboardItems; Format: PChar; Data: Pointer; Size: Integer): Boolean;
@@ -246,15 +212,13 @@ begin
   AddFormat(Items, string(Format), Bytes);
 end;
 
-procedure SetCustom(Format: PChar; Data: Pointer; Size: Integer); cdecl;
+procedure WriteClipboard(const Mime: string; const Bytes: TBytes);
 var
   Items: TClipboardItems;
 begin
-  if AddCustom(Items, Format, Data, Size) then
-  begin
-    AddTextAliases(Items);
-    GWriteFormats(Items);
-  end;
+  AddFormat(Items, Mime, Bytes);
+  AddTextAliases(Items);
+  GWriteFormats(Items);
 end;
 
 procedure SetArray(Data: PFmuxClipboardDataArray; Count: Integer); cdecl;
@@ -281,18 +245,7 @@ begin
   GAvailableFormats := AvailableFormats;
   GReadFormat := ReadFormat;
   GWriteFormats := WriteFormats;
-  GCustomBytes := nil;
-  GImagePixels := nil;
-  FMUX.Api.FmuxClipboardHasText := HasText;
-  FMUX.Api.FmuxClipboardGetText := GetText;
-  FMUX.Api.FmuxClipboardSetText := SetText;
-  FMUX.Api.FmuxClipboardHasImage := HasImage;
-  FMUX.Api.FmuxClipboardGetImage := GetImage;
-  FMUX.Api.FmuxClipboardSetImage := SetImage;
-  FMUX.Api.FmuxClipboardHasCustom := HasCustom;
-  FMUX.Api.FmuxClipboardGetCustom := GetCustom;
-  FMUX.Api.FmuxClipboardSetCustom := SetCustom;
-  FMUX.Api.FmuxClipboardSetArray := SetArray;
+  FireLinux.Api.FmuxClipboardSetArray := SetArray;
 end;
 
 end.

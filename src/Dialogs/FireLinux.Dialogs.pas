@@ -5,9 +5,8 @@
 /// through the xdg-desktop-portal FileChooser with an automatic fallback to FMX's own file dialog form; message
 /// dialogs and input queries with FMX's dialog forms.</summary>
 /// <remarks>
-/// <para>FireLinux.Wayland.Fmux routes FMX's file dialogs (TOpenDialog, TSaveDialog, SelectDirectory: FmuxFilesDialog) and
-/// FMX's synchronous message dialogs (FmuxMessageDialog) to GetFireLinuxDialogBackend, and installs the hooks of the
-/// platform (ConfigureDialogHooks): its event loop keeps running while a portal dialog is open, and the
+/// <para>FireLinux.DialogService routes FMX file and message dialogs to GetFireLinuxDialogBackend.
+/// The driver installs ConfigureDialogHooks: its event loop keeps running while a portal dialog is open, and the
 /// program's windows are blocked as under a modal form.</para>
 /// <para>The default backend tries the portal and falls back to FMX's file dialog when there is none (no session
 /// bus, no xdg-desktop-portal, no FileChooser, folder selection before FileChooser version 3, or the environment
@@ -34,8 +33,7 @@ type
     function InputQuery(const Caption: string; const Prompts: TArray<string>; var Values: TArray<string>): Boolean; virtual;
   end;
 
-/// <summary>Replaces the dialog backend; it also takes FMX's dialog services over (TDialogService...). nil restores
-/// the default: the portal with automatic FMX fallback, and FMX's own dialog services. Main thread only.</summary>
+/// <summary>Replaces the backend for all FMX dialog services. Pass nil for automatic portal selection. Main thread only.</summary>
 procedure SetFireLinuxDialogBackend(const Backend: IFireLinuxDialogBackend);
 /// <summary>The dialog backend (the default one unless SetFireLinuxDialogBackend installed another).</summary>
 
@@ -47,10 +45,12 @@ function GetFireLinuxDialogBackend: IFireLinuxDialogBackend;
 
 procedure ConfigureDialogHooks(const Pump: TDBusPump; const BeginModal: TFunc<string>; const EndModal: TProc);
 
+procedure RegisterMessageServices;
+
 implementation
 
 uses
-  System.Classes, FMX.Platform, FMX.Dialogs.Linux, FMX.DialogHelper,
+  System.Classes, FMX.Platform, FMX.DialogHelper,
   FMX.Dialogs.Default, FireLinux.Portal, FireLinux.FileDialog, FireLinux.Log;
 
 type
@@ -84,11 +84,6 @@ var
   GPump: TDBusPump;
   GBeginModal: TFunc<string>;
   GEndModal: TProc;
-  GService: IInterface;
-  // FMX's own dialog services (FMX.Dialogs.Linux) while an installed backend replaces them.
-  GInstalled: Boolean;
-  GFMXSync: IInterface;
-  GFMXAsync: IInterface;
 
 function CopyStrings(const Values: array of string): TArray<string>;
 var
@@ -99,47 +94,17 @@ begin
     Result[I] := Values[I];
 end;
 
-procedure ReplaceService(const AGuid: TGUID; const AService: IInterface);
+procedure RegisterMessageServices;
 begin
-  TPlatformServices.Current.RemovePlatformService(AGuid);
-  if AService <> nil then
-    TPlatformServices.Current.AddPlatformService(AGuid, AService);
-end;
-
-procedure InstallService;
-begin
-  if GInstalled then
-    Exit;
-  if GService = nil then
-    GService := TWaylandDialogService.Create;
-  if not TPlatformServices.Current.SupportsPlatformService(IFMXDialogServiceSync, GFMXSync) then
-    GFMXSync := nil;
-  if not TPlatformServices.Current.SupportsPlatformService(IFMXDialogServiceAsync, GFMXAsync) then
-    GFMXAsync := nil;
-  ReplaceService(IFMXDialogServiceSync, GService);
-  ReplaceService(IFMXDialogServiceAsync, GService);
-  GInstalled := True;
-end;
-
-procedure RestoreService;
-begin
-  if not GInstalled then
-    Exit;
-  ReplaceService(IFMXDialogServiceSync, GFMXSync);
-  ReplaceService(IFMXDialogServiceAsync, GFMXAsync);
-  GFMXSync := nil;
-  GFMXAsync := nil;
-  GInstalled := False;
+  var Service := TWaylandDialogService.Create;
+  TPlatformServices.Current.AddPlatformService(IFMXDialogServiceSync, Service);
+  TPlatformServices.Current.AddPlatformService(IFMXDialogServiceAsync, Service);
 end;
 
 procedure SetFireLinuxDialogBackend(const Backend: IFireLinuxDialogBackend);
 begin
   MessageDialogCheckInUIThread;
   GBackend := Backend;
-  if Backend <> nil then
-    InstallService
-  else
-    RestoreService;
 end;
 
 function GetFireLinuxDialogBackend: IFireLinuxDialogBackend;
@@ -365,9 +330,6 @@ initialization
 
 finalization
   GBackend := nil;
-  GService := nil;
-  GFMXSync := nil;
-  GFMXAsync := nil;
   GPump := nil;
   GBeginModal := nil;
   GEndModal := nil;

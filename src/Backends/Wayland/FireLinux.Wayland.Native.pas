@@ -4,8 +4,8 @@
 /// <summary>The native Wayland handles of FMX windows, for code that renders to them itself (a GPU canvas creating a
 /// VkSurfaceKHR with vkCreateWaylandSurfaceKHR, for example).</summary>
 /// <remarks>The contract (see README.md, "IFireLinuxNativeWindow"): FireLinux registers an object implementing
-/// IFireLinuxNativeWindow as an FMX platform service when it connects (FmuxInit, during the initialization of
-/// FMX.Platform). A library that must not depend on FireLinux declares an interface with the same GUID, the same
+/// IFireLinuxNativeWindow as an FMX platform service during display connection.
+/// A library that must not depend on FireLinux declares an interface with the same GUID, the same
 /// methods in the same order and the same signatures, and asks for it with
 /// TPlatformServices.Current.SupportsPlatformService(IID, Intf). Do not change this declaration: add a new
 /// interface with a new GUID instead.</remarks>
@@ -22,7 +22,8 @@ type
     ['{B04A2FBC-1322-42BC-98A6-D526A7854F2C}']
     /// <summary>The wl_display* of the process's connection to the compositor.</summary>
     function GetWaylandDisplay: Pointer;
-    /// <summary>The wl_surface* of the window of AHandle; nil if AHandle is not a window of FireLinux.</summary>
+    /// <summary>The wl_surface* stays valid until AHandle is destroyed, even across Hide/Show. Requesting it
+    /// opts this handle out of surface recreation on WSLg. Returns nil for non-FireLinux handles.</summary>
     function GetWaylandSurface(const AHandle: TWindowHandle): Pointer;
     /// <summary>Size of the window's surface in buffer pixels (logical client size x scale, rounded): the size of a
     /// swapchain for it.</summary>

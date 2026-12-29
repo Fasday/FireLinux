@@ -1,5 +1,17 @@
 # Third-party notices
 
+## Delphi and FireMonkey for Linux
+
+FireLinux builds against the user's RAD Studio installation. The compiler, FireMonkey DCUs and
+`FMX.Controls.Linux.res` (the style resource linked by `src/FMX.Controls.Linux.pas`) are supplied
+by that installation. The FireLinux MIT license grants no rights to those SDK components. Consult
+the license and deployment documentation for the installed version before distributing an application.
+
+The unit names, service signatures and callbacks in `src/Compatibility/FMUX.Api.pas` support
+interoperability with Linux64 FireMonkey and third-party components. The build does not extract
+an interface from the installed `FMUX.Api.pas`.
+Do not include old generated copies from `gen/` or local SDK files in a FireLinux source distribution.
+
 ## CLOUDS texture in `src/FMX.Filter.res`
 
 Copyright © Microsoft 2008

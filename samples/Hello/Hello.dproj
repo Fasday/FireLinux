@@ -240,7 +240,7 @@
     <PropertyGroup Condition="'$(Base_Linux64)'!=''">
         <DCC_Namespace>FMX;Posix;Linuxapi;$(DCC_Namespace)</DCC_Namespace>
         <DCC_IncludePath>..\..\src;..\..\src\Rendering;$(DCC_IncludePath)</DCC_IncludePath>
-        <DCC_UnitSearchPath>..\..\src;..\..\src\Backends\Wayland;..\..\src\Backends\Wayland\Protocols;..\..\src\Backends\X11;..\..\src\Rendering;..\..\src\Dialogs;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
+        <DCC_UnitSearchPath>..\..\src;..\..\src\Compatibility;..\..\src\Backends\Wayland;..\..\src\Backends\Wayland\Protocols;..\..\src\Backends\X11;..\..\src\Rendering;..\..\src\Dialogs;$(DCC_UnitSearchPath)</DCC_UnitSearchPath>
         <DCC_ResourcePath>..\..\src;.;$(DCC_ResourcePath)</DCC_ResourcePath>
         <Debugger_Launcher>/usr/bin/gnome-terminal -- &quot;%debuggee%&quot;</Debugger_Launcher>
         <Manifest_File>(None)</Manifest_File>
@@ -321,7 +321,8 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
-        <DCCReference Include="..\..\src\FMUX.Api.pas"/>
+        <DCCReference Include="..\..\src\Compatibility\FMUX.Api.pas"/>
+        <DCCReference Include="..\..\src\FireLinux.Api.pas"/>
         <DCCReference Include="HelloBackendProbe.pas">
             <Form>HelloBackendProbeForm</Form>
         </DCCReference>
@@ -371,7 +372,8 @@
         <DCCReference Include="..\..\src\Backends\Wayland\Protocols\FireLinux.Wayland.Protocol.XdgToplevelIconV1.pas"/>
         <DCCReference Include="..\..\src\Backends\Wayland\Protocols\FireLinux.Wayland.Protocol.XdgForeignUnstableV2.pas"/>
         <DCCReference Include="..\..\src\Backends\Wayland\Protocols\FireLinux.Wayland.Protocol.XdgShell.pas"/>
-        <DCCReference Include="..\..\src\FireLinux.FmuxLoad.pas"/>
+        <DCCReference Include="..\..\src\FMX.Platform.Linux.pas"/>
+        <DCCReference Include="..\..\src\FireLinux.Backend.pas"/>
         <DCCReference Include="..\..\src\FireLinux.Frame.pas"/>
         <DCCReference Include="..\..\src\FireLinux.SystemFont.pas"/>
         <DCCReference Include="..\..\src\Backends\X11\FireLinux.X11.Fmux.pas"/>

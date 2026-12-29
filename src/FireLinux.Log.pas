@@ -24,9 +24,6 @@ procedure WlLog(const ALevel: TWlLogLevel; const AFormat: string; const AArgs: a
 /// <summary>Writes a warning once per AKey (later calls with the same key are ignored).</summary>
 
 procedure WlLogOnce(const AKey, AMessage: string);
-/// <summary>Called by the generated stubs of FMUX.Api: notes once that an FMUX function is not implemented.</summary>
-
-procedure FmuxStubCalled(const AName: string);
 
 implementation
 
@@ -122,11 +119,6 @@ begin
   end;
   if First then
     WlLog(TWlLogLevel.Warning, AMessage);
-end;
-
-procedure FmuxStubCalled(const AName: string);
-begin
-  WlLogOnce('stub:' + AName, AName + ' is not implemented (stub returns zero)');
 end;
 
 initialization

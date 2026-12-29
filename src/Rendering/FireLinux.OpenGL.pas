@@ -4,7 +4,7 @@ unit FireLinux.OpenGL;
 interface
 
 uses
-  System.Types, FMUX.Api, FireLinux.RasterFrame;
+  System.Types, FireLinux.Backend, FireLinux.Bitmaps, FireLinux.RasterFrame;
 
 {$SCOPEDENUMS ON}
 type
@@ -13,6 +13,7 @@ type
   TEglNativeDisplay = function: Pointer;
 
   IGLReadback = interface
+    procedure ReleaseSurface;
     function Present(Frame: PRasterFrame; Texture: Cardinal; W, H: Integer): Boolean;
     function Capture: Pointer;
     function Submit(Frame: PRasterFrame; W, H: Integer; TopDown: Boolean): Boolean;
@@ -22,6 +23,7 @@ type
 {$SCOPEDENUMS OFF}
 
 procedure ConfigureOpenGL(APlatform: TEglPlatform; AGetNativeDisplay: TEglNativeDisplay);
+function CanPresentOpenGLWindow: Boolean;
 
 // FMX.Context.Linux owns rendering, shaders and FBOs. FireLinux manages
 // EGL context lifetime and presents the resolved textures of OpenGL forms.
@@ -34,14 +36,14 @@ procedure MakeOpenGLContextCurrent(Context: Pointer); cdecl;
 procedure ShutdownOpenGL;
 
 // A form context calls FmuxFlushBuffer synchronously inside its paint callback.
-function PaintOpenGLForm(Window: Pointer; const Info: TFmuxCreateStruct; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
+function PaintOpenGLForm(Window: Pointer; const Info: TWindowBinding; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
 
 procedure FlushOpenGLBuffer(Window: Pointer; Texture: Integer); cdecl;
 
 implementation
 
 uses
-  System.SysUtils, System.Generics.Collections, Posix.Dlfcn, Linuxapi.OpenGL,
+  System.SysUtils, System.Generics.Collections, Posix.Base, Posix.Dlfcn, Linuxapi.OpenGL,
   FMX.Forms3D, FMX.Types3D, FMX.Context.Linux, FireLinux.Posix, FireLinux.Log,
   FireLinux.Cairo;
 
@@ -63,32 +65,21 @@ type
     Deadline: Int64;
   end;
 
-  // Linux64 wayland-egl-backend.h, wl_egl_window version 3.
-  // Stable storage for the driver callbacks until eglDestroySurface.
-  TWlEglWindow = record
-    Version: NativeInt;
-    Width, Height, DX, DY, AttachedWidth, AttachedHeight: Integer;
-    Driver: Pointer;
-    Resize: procedure(Window, Driver: Pointer); cdecl;
-    Detach: procedure(Driver: Pointer); cdecl;
-    Surface: Pointer;
-  end;
-
   TReadback = class(TInterfacedObject, IGLReadback)
   private
     FOwner: TEGLContext;
     FSurface: Pointer;
     FPresentedContext: TEGLContext;
     FPresentedTexture: Cardinal;
-    FNative: TWlEglWindow;
+    FWaylandWindow: Pointer;
     FSlots: array[0..1] of TPackSlot;
     FHead, FCount, FTextureWidth, FTextureHeight, FWidth, FHeight: Integer;
     FTopDown, FDisabled: Boolean;
-    procedure ReleaseSurface;
     procedure Clear;
     function Fail: Boolean;
   public
     destructor Destroy; override;
+    procedure ReleaseSurface;
     function Present(Frame: PRasterFrame; Texture: Cardinal; W, H: Integer): Boolean;
     function Capture: Pointer;
     function Submit(Frame: PRasterFrame; W, H: Integer; TopDown: Boolean): Boolean;
@@ -105,6 +96,7 @@ const
   GL_TIMEOUT_EXPIRED = $911B;
   GL_CONDITION_SATISFIED = $911C;
   EGL_NONE = $3038;
+  EGL_VENDOR = $3053;
   EGL_OPENGL_API = $30A2;
   EGL_PLATFORM_X11_EXT = $31D5;
   EGL_PLATFORM_WAYLAND_EXT = $31D8;
@@ -120,6 +112,11 @@ const
 
 var
   LibraryHandle: NativeUInt;
+  WaylandEgl: NativeUInt;
+  WaylandEglAvailable: Boolean;
+  wl_egl_window_create: function(Surface: Pointer; Width, Height: Integer): Pointer; cdecl;
+  wl_egl_window_resize: procedure(Window: Pointer; Width, Height, DX, DY: Integer); cdecl;
+  wl_egl_window_destroy: procedure(Window: Pointer); cdecl;
   GPlatform: TEglPlatform;
   GGetNativeDisplay: TEglNativeDisplay;
   Display, Config: Pointer;
@@ -152,40 +149,12 @@ threadvar
   Target: TPaintTarget;
   ActiveContext: TEGLContext;
 
-procedure MatchDepthBuffer;
-var
-  Kind, Name, OldBuffer, W, H, Samples: Integer;
-  View: array[0..3] of Integer;
-begin
-  // FMXLinux 1.82 allocates a non-MSAA window's depth/stencil buffer
-  // in logical units. The smaller attachment clips the entire framebuffer.
-  glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT,
-    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, @Kind);
-  if Kind <> GL_RENDERBUFFER_EXT then
-    Exit;
-  glGetFramebufferAttachmentParameterivEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT,
-    GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, @Name);
-  glGetIntegerv(GL_VIEWPORT, @View[0]);
-  glGetIntegerv(GL_RENDERBUFFER_BINDING_EXT, @OldBuffer);
-  glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, Name);
-  try
-    glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_WIDTH_EXT, @W);
-    glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_HEIGHT_EXT, @H);
-    glGetRenderbufferParameterivEXT(GL_RENDERBUFFER_EXT, GL_RENDERBUFFER_SAMPLES, @Samples);
-    if (Samples = 0) and (View[2] > 0) and (View[3] > 0) and ((W <> View[2]) or (H <> View[3])) then
-      glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_DEPTH24_STENCIL8_EXT, View[2], View[3]);
-  finally
-    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, OldBuffer);
-  end;
-end;
-
-function PaintOpenGLForm(Window: Pointer; const Info: TFmuxCreateStruct; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
+function PaintOpenGLForm(Window: Pointer; const Info: TWindowBinding; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
 var
   Saved: TPaintTarget;
-  Context: TContext3D;
   R: TRectF;
 begin
-  Result := ((Frame.Bits <> nil) or (Frame.NativeWindow <> nil)) and Info.OpenGL and (TObject(Info.Data) is TCustomForm3D) and
+  Result := ((Frame.Bits <> nil) or (Frame.NativeWindow <> nil)) and Info.GPUSurface and (TObject(Info.Data) is TCustomForm3D) and
     (TCustomForm3D(Info.Data).Context is TCustomContextOpenGL);
   if not Result then
     Exit;
@@ -202,17 +171,7 @@ begin
       R := RectF(0, 0, Frame.Width / Frame.Scale, Frame.Height / Frame.Scale)
     else
       R := Dirty;
-    Context := TCustomForm3D(Info.Data).Context;
-    // BeginScene is nestable. Only the outer EndScene resolves and flushes.
-    if (Frame.Scale > 1) and (Context <> nil) and Context.BeginScene then
-    try
-      MatchDepthBuffer;
-      Info.PaintCallback(Info.Data, Frame, PRectFArray(@R), 1);
-    finally
-      Context.EndScene;
-    end
-    else
-      Info.PaintCallback(Info.Data, Frame, PRectFArray(@R), 1);
+    Info.Paint(Info.Data, Frame, R);
   finally
     Target := Saved;
   end;
@@ -274,12 +233,16 @@ end;
 
 procedure TReadback.ReleaseSurface;
 begin
+  FPresentedContext := nil;
+  FPresentedTexture := 0;
   if (FSurface <> nil) and (Display <> nil) then
     eglDestroySurface(Display, FSurface);
   FSurface := nil;
-  if Assigned(FNative.Detach) and (Display <> nil) then
-    FNative.Detach(FNative.Driver);
-  FNative := Default(TWlEglWindow);
+  if FWaylandWindow <> nil then
+  begin
+    wl_egl_window_destroy(FWaylandWindow);
+    FWaylandWindow := nil;
+  end;
 end;
 
 function TReadback.Present(Frame: PRasterFrame; Texture: Cardinal; W, H: Integer): Boolean;
@@ -298,24 +261,22 @@ begin
     Native := Frame.NativeWindow;
     if GPlatform = TEglPlatform.Wayland then
     begin
-      FNative.Version := 3;
-      FNative.Surface := Native;
-      FNative.Width := Frame.Width;
-      FNative.Height := Frame.Height;
-      Native := @FNative;
+      if not WaylandEglAvailable then
+        Exit;
+      FWaylandWindow := wl_egl_window_create(Native, Frame.Width, Frame.Height);
+      if FWaylandWindow = nil then
+        Exit;
+      Native := FWaylandWindow;
     end;
     FSurface := eglCreateWindowSurface(Display, Config, Native, nil);
     if FSurface = nil then
+    begin
+      ReleaseSurface;
       Exit;
+    end;
   end
-  else if (GPlatform = TEglPlatform.Wayland) and
-    ((FNative.Width <> Frame.Width) or (FNative.Height <> Frame.Height)) then
-  begin
-    FNative.Width := Frame.Width;
-    FNative.Height := Frame.Height;
-    if Assigned(FNative.Resize) then
-      FNative.Resize(@FNative, FNative.Driver);
-  end;
+  else if (FWaylandWindow <> nil) and ((FWidth <> Frame.Width) or (FHeight <> Frame.Height)) then
+    wl_egl_window_resize(FWaylandWindow, Frame.Width, Frame.Height, 0, 0);
   if eglMakeCurrent(Display, FSurface, FSurface, ActiveContext.Handle) = 0 then
     Exit;
   try
@@ -379,13 +340,12 @@ begin
     Frame.Width := FWidth;
     Frame.Height := FHeight;
     Frame.Stride := FWidth * 4;
-    B := FmuxBitmapCreate(FWidth, FHeight, nil);
+    B := BitmapCreate(FWidth, FHeight, nil);
     try
       Frame.Bits := B.Data;
       Target := Default(TPaintTarget);
       Target.Frame := @Frame;
-      // Read the resolved texture only on explicit capture. FMXLinux's
-      // window CopyToBits reads a logical-size subrectangle at HiDPI.
+      // Explicit capture reads the entire resolved texture, including HiDPI pixels.
       FlushOpenGLBuffer(nil, FPresentedTexture);
       if Frame.Drawn then
       begin
@@ -394,7 +354,7 @@ begin
       end;
     finally
       if B <> nil then
-        FmuxBitmapDestroy(B);
+        BitmapDestroy(B);
     end;
   finally
     Target := Saved;
@@ -638,6 +598,34 @@ begin
   GGetNativeDisplay := AGetNativeDisplay;
 end;
 
+function CanPresentOpenGLWindow: Boolean;
+begin
+  Result := (GPlatform <> TEglPlatform.Wayland) or WaylandEglAvailable;
+end;
+
+function mincore(Address: Pointer; Length: NativeUInt; Vector: PByte): Integer; cdecl; external libc name 'mincore';
+
+function LoadWaylandEgl(EglDisplay: Pointer): Boolean;
+var
+  Resident: Byte;
+begin
+  // Delphi can reserve page zero with PROT_NONE. Mesa uses mincore to distinguish
+  // a wl_egl_window version from a legacy surface pointer, and would dereference 3.
+  if string(eglQueryString(EglDisplay, EGL_VENDOR)).Contains('Mesa') and (mincore(nil, 1, @Resident) = 0) then
+  begin
+    WlLogOnce('mesa-zero-page', 'OpenGL: page zero is mapped; using raster presentation for Mesa Wayland');
+    Exit(False);
+  end;
+  if WaylandEgl = 0 then
+    WaylandEgl := dlopen('libwayland-egl.so.1', RTLD_NOW or RTLD_LOCAL);
+  if WaylandEgl = 0 then
+    Exit(False);
+  @wl_egl_window_create := dlsym(WaylandEgl, 'wl_egl_window_create');
+  @wl_egl_window_resize := dlsym(WaylandEgl, 'wl_egl_window_resize');
+  @wl_egl_window_destroy := dlsym(WaylandEgl, 'wl_egl_window_destroy');
+  Result := Assigned(wl_egl_window_create) and Assigned(wl_egl_window_resize) and Assigned(wl_egl_window_destroy);
+end;
+
 procedure Check(Success: Boolean; const Operation: string);
 begin
   if not Success then
@@ -700,6 +688,8 @@ begin
         'choose offscreen configuration');
     if Count = 0 then
       raise Exception.Create('OpenGL: no desktop OpenGL configuration');
+    if GPlatform = TEglPlatform.Wayland then
+      WaylandEglAvailable := LoadWaylandEgl(Candidate);
     Contexts := TObjectList<TEGLContext>.Create(True);
     Display := Candidate;
   except

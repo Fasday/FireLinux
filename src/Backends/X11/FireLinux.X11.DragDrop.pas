@@ -3,11 +3,11 @@
 interface
 
 uses
-  System.Classes, System.SysUtils, System.Types, FMX.Types, FMUX.Api,
+  System.Classes, System.SysUtils, System.Types, FMX.Types, FireLinux.Backend,
   FireLinux.X11.Xlib, FireLinux.DragFormats;
 
 type
-  TXDropHandler = function(Window: TXID; const Drag: TDragObject; const Point: TPoint; Action: TFmuxDragAction): TFmuxDragOperation;
+  TXDropHandler = function(Window: TXID; const Drag: TDragObject; const Point: TPoint; Action: TDropAction): TDragOperation;
 
   TXDragDrop = class(TComponent)
   private
@@ -31,7 +31,7 @@ type
         Version: Integer;
         Mime: string;
         Position: TPoint;
-        Operation: TFmuxDragOperation;
+        Operation: TDragOperation;
         Drag: TDragObject;
         Transfer: TMemoryStream;
         Deadline: Int64;
@@ -62,7 +62,7 @@ type
     procedure ReadIncrement(const Event: TXPropertyEvent);
     procedure SetTargetData(const Bytes: TBytes; Valid: Boolean);
     procedure DropTarget;
-    function AcceptAction(Operation: TFmuxDragOperation): TXID;
+    function AcceptAction(Operation: TDragOperation): TXID;
     function HandleClient(const Event: TXClientEvent): Boolean;
     function GetDragging: Boolean;
   protected
@@ -238,7 +238,9 @@ begin
     FSource.Types := [FUri];
   if Length(FSource.Text) > 0 then
     FSource.Types := FSource.Types + [FText, FUtf8, FPlain];
-  if Data.Data.IsType<TFireLinuxDragData>then
+  // Plain text and file drags have no custom action mask. Default to copy.
+  Payload := Default(TFireLinuxDragData);
+  if Data.Data.IsType<TFireLinuxDragData> then
   begin
     Payload := Data.Data.AsType<TFireLinuxDragData>;
     FSource.Finished := Payload.Finished;
@@ -484,7 +486,7 @@ begin
   if State.WatchSource and (XGetWindowAttributes(FDisplay, State.Source, Attr) <> 0) then
     XSelectInput(FDisplay, State.Source, Attr.YourEventMask and not StructureNotifyMask);
   if Notify and State.Hovering then
-    FHandler(State.Window, State.Drag, State.Position, TFmuxDragAction.Cancel);
+    FHandler(State.Window, State.Drag, State.Position, TDropAction.Cancel);
 end;
 
 procedure TXDragDrop.EnterTarget(const Event: TXClientEvent);
@@ -587,18 +589,18 @@ begin
   end;
 end;
 
-function TXDragDrop.AcceptAction(Operation: TFmuxDragOperation): TXID;
+function TXDragDrop.AcceptAction(Operation: TDragOperation): TXID;
 begin
   Result := 0;
-  if (Operation <> TFmuxDragOperation.None) and (FTarget.Source = FSource.Window) then
+  if (Operation <> TDragOperation.None) and (FTarget.Source = FSource.Window) then
     Exit(FTarget.Action); // A local target can choose its own logical operation.
   case Operation of
-    TFmuxDragOperation.Copy:
+    TDragOperation.Copy:
       Result := FCopy;
-    TFmuxDragOperation.Move:
+    TDragOperation.Move:
       if FTarget.Action = FMove then
         Result := FMove;
-    TFmuxDragOperation.Link:
+    TDragOperation.Link:
       if FTarget.Action = FLink then
         Result := FLink;
   end;
@@ -608,14 +610,14 @@ end;
 
 procedure TXDragDrop.ReplyPosition;
 var
-  Operation: TFmuxDragOperation;
+  Operation: TDragOperation;
   Action: TXID;
   Flags: Integer;
   Serial: Cardinal;
   Drag: TDragObject;
 begin
   Serial := FTargetSerial;
-  Operation := TFmuxDragOperation.None;
+  Operation := TDragOperation.None;
   if FTarget.Ready then
   begin
     if FTarget.Source = FSource.Window then
@@ -623,7 +625,7 @@ begin
     else
       Drag := FTarget.Drag;
     FTarget.Hovering := True;
-    Operation := FHandler(FTarget.Window, Drag, FTarget.Position, TFmuxDragAction.Over);
+    Operation := FHandler(FTarget.Window, Drag, FTarget.Position, TDropAction.Over);
   end;
   if Serial <> FTargetSerial then
     Exit;
@@ -632,7 +634,7 @@ begin
   if Action <> 0 then
     Flags := Flags or 1
   else
-    Operation := TFmuxDragOperation.None;
+    Operation := TDragOperation.None;
   FTarget.Operation := Operation;
   Send(FTarget.Source, FTarget.Source, FStatus, FTarget.Window, Flags, 0, 0, Action);
 end;
@@ -738,7 +740,7 @@ end;
 
 procedure TXDragDrop.DropTarget;
 var
-  Operation: TFmuxDragOperation;
+  Operation: TDragOperation;
   Action, Source, Window: TXID;
   Drag: TDragObject;
   Serial, Version: Cardinal;
@@ -754,8 +756,8 @@ begin
       Drag := FSource.Drag
     else
       Drag := FTarget.Drag;
-    Operation := FHandler(Window, Drag, FTarget.Position, TFmuxDragAction.Drop);
-    if Operation = TFmuxDragOperation.None then
+    Operation := FHandler(Window, Drag, FTarget.Position, TDropAction.Drop);
+    if Operation = TDragOperation.None then
       Action := 0;
   end;
   if Version < 5 then
