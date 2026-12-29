@@ -58,7 +58,7 @@ implementation
 
 uses
   System.SysUtils, System.Math, System.UITypes, FMX.Platform.Linux,
-  FMX.Canvas.Linux, FMUX.Api, FireLinux.Cairo;
+  FMX.Canvas.Linux, FireLinux.Backend, FireLinux.Bitmaps, FireLinux.Cairo;
 
 var
   GetFrame: TCaptureFrame;
@@ -85,7 +85,7 @@ begin
   try
     Result := CreateBitmapFromHandle(B);
   finally
-    FmuxBitmapDestroy(B);
+    BitmapDestroy(B);
   end;
 end;
 
@@ -107,14 +107,14 @@ begin
   Result := nil;
   if (Data = nil) or (W <= 0) or (H <= 0) or (Int64(W) * H > 67108864) then
     Exit;
-  B := FmuxBitmapCreate(W, H, nil);
+  B := BitmapCreate(W, H, nil);
   Move(Data^, B.Data^, W * H * 4);
   Result := B;
 end;
 
 function MouseButtonNumber(Button: Integer): Integer;
 begin
-  // FMUX.Api documents X button numbers, but the FMXLinux sample passes state bits.
+  // Accept both X button numbers and the state bits used by older applications.
   case Button of
     1, FMUX_STATE_LEFT:
       Result := 1;

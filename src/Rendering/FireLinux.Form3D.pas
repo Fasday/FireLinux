@@ -4,13 +4,15 @@ unit FireLinux.Form3D;
 interface
 
 uses
-  System.Types, FMUX.Api, FireLinux.OpenGL, FireLinux.RasterFrame;
+  System.Types, FireLinux.Backend, FireLinux.Bitmaps, FireLinux.OpenGL, FireLinux.RasterFrame;
 
-function DirectForm(const Info: TFmuxCreateStruct): Boolean;
+function DirectForm(const Info: TWindowBinding): Boolean;
 
-function PaintForm3D(Window: Pointer; const Info: TFmuxCreateStruct; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
+procedure ReleaseFormSurface(const Info: TWindowBinding; const Readback: IGLReadback);
 
-function CaptureForm3D(const Info: TFmuxCreateStruct; const Readback: IGLReadback): Pointer;
+function PaintForm3D(Window: Pointer; const Info: TWindowBinding; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
+
+function CaptureForm3D(const Info: TWindowBinding; const Readback: IGLReadback): Pointer;
 
 implementation
 
@@ -18,29 +20,39 @@ uses
   System.SysUtils, FMX.Types3D, FMX.Forms, FMX.Forms3D, FMX.Canvas.GPU,
   FMX.Context.Linux, FireLinux.Vulkan, FireLinux.Cairo;
 
-function FormContext(const Info: TFmuxCreateStruct): TContext3D;
+function FormContext(const Info: TWindowBinding): TContext3D;
 begin
   Result := nil;
-  if Info.OpenGL and (TObject(Info.Data) is TCustomForm3D) then
+  if Info.GPUSurface and (TObject(Info.Data) is TCustomForm3D) then
     Result := TCustomForm3D(Info.Data).Context
-  else if Info.OpenGL and (TObject(Info.Data) is TCustomForm) and
+  else if Info.GPUSurface and (TObject(Info.Data) is TCustomForm) and
     (TCustomForm(Info.Data).Canvas is TCustomCanvasGpu) then
     Result := TCustomCanvasGpu(TCustomForm(Info.Data).Canvas).Context;
 end;
 
-function DirectForm(const Info: TFmuxCreateStruct): Boolean;
+procedure ReleaseFormSurface(const Info: TWindowBinding; const Readback: IGLReadback);
+begin
+  // The FMX context survives Hide, but its presentation objects belong to the old wl_surface.
+  if Readback <> nil then
+    Readback.ReleaseSurface;
+  var Context := FormContext(Info);
+  if Context is TVulkanContext then
+    TVulkanContext(Context).ReleaseWindowSurface;
+end;
+
+function DirectForm(const Info: TWindowBinding): Boolean;
 var
   C: TContext3D;
 begin
   Result := False;
-  if not Info.OpenGL or Info.Popup or Info.Transparent then
+  if not Info.GPUSurface or Info.Popup or Info.Transparent then
     Exit;
   C := FormContext(Info);
-  Result := ((C is TVulkanContext) or (C is TCustomContextOpenGL)) and
+  Result := ((C is TVulkanContext) or ((C is TCustomContextOpenGL) and CanPresentOpenGLWindow)) and
     (GetEnvironmentVariable('FIRELINUX_GPU_PRESENT') <> '0');
 end;
 
-function PaintForm3D(Window: Pointer; const Info: TFmuxCreateStruct; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
+function PaintForm3D(Window: Pointer; const Info: TWindowBinding; Frame: PRasterFrame; const Dirty: TRectF; var Readback: IGLReadback): Boolean;
 var
   C: TContext3D;
   R: TRectF;
@@ -54,14 +66,14 @@ begin
     TVulkanContext(C).PaintWindow(Frame, R, TObject(Info.Data) is TCustomForm,
       procedure
       begin
-        Info.PaintCallback(Info.Data, Frame, PRectFArray(@R), 1);
+        Info.Paint(Info.Data, Frame, R);
       end);
     Exit(True);
   end;
   Result := PaintOpenGLForm(Window, Info, Frame, Dirty, Readback);
 end;
 
-function CaptureForm3D(const Info: TFmuxCreateStruct; const Readback: IGLReadback): Pointer;
+function CaptureForm3D(const Info: TWindowBinding; const Readback: IGLReadback): Pointer;
 var
   C: TContext3D;
   W, H: Integer;
@@ -77,12 +89,12 @@ begin
   H := TVulkanContext(C).PixelHeight;
   if (W <= 0) or (H <= 0) or (Int64(W) * H > 67108864) then
     Exit;
-  B := FmuxBitmapCreate(W, H, nil);
+  B := BitmapCreate(W, H, nil);
   try
     C.CopyToBits(B.Data, W * 4, Rect(0, 0, W, H));
     Result := B;
   except
-    FmuxBitmapDestroy(B);
+    BitmapDestroy(B);
     raise;
   end;
 end;

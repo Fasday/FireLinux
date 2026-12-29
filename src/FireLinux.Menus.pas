@@ -75,7 +75,6 @@ type
 
   TWaylandMenuService = class(TInterfacedObject, IFMXMenuService)
   private
-    FOriginal: IFMXMenuService;
     FViews: TDictionary<Pointer, TFireLinuxMainMenuView>;
     FRetired: TList<TFireLinuxMainMenuView>;
     FLoops: TList<IMenuView>;
@@ -93,7 +92,7 @@ type
     function LiveProxy(Item: TMenuItem): Boolean;
     function KeyDown(Form: TCommonCustomForm; Key: Word; KeyChar: Char; Shift: TShiftState): Boolean;
   public
-    constructor Create(const Original: IFMXMenuService);
+    constructor Create;
     destructor Destroy; override;
     procedure StartMenuLoop(const AView: IMenuView);
     function ShortCutToText(ShortCut: TShortCut): string;
@@ -109,7 +108,6 @@ type
 var
   GService: IFMXMenuService;
   GServiceObject: TWaylandMenuService;
-  GPreviousInit: TProcedure;
 
 procedure SetBackendHandle(Object_: TFmxObject; Handle: TFmxHandle);
 var
@@ -380,10 +378,9 @@ begin
   Sync;
 end;
 
-constructor TWaylandMenuService.Create(const Original: IFMXMenuService);
+constructor TWaylandMenuService.Create;
 begin
   inherited Create;
-  FOriginal := Original;
   FViews := TDictionary<Pointer, TFireLinuxMainMenuView>.Create;
   FRetired := TList<TFireLinuxMainMenuView>.Create;
   FLoops := TList<IMenuView>.Create;
@@ -505,15 +502,9 @@ begin
       if AView.Selected = nil then
         SelectItem(AView, 1, True);
     end;
-    // Keep TPlatformLinux's menu stack: it routes keyboard input to nested FMX menus.
-    if FOriginal <> nil then
-      FOriginal.StartMenuLoop(AView)
-    else
-    begin
-      AView.Loop := True;
-      while AView.Loop and not Application.Terminated do
-        Application.HandleMessage;
-    end;
+    AView.Loop := True;
+    while AView.Loop and not Application.Terminated do
+      Application.HandleMessage;
   finally
     FLoops.Remove(AView);
     // FMX reuses the items when it builds the next popup view.
@@ -833,16 +824,11 @@ begin
 end;
 
 procedure InstallWaylandMenuService;
-var
-  Original: IFMXMenuService;
 begin
   if GService <> nil then
     Exit;
-  if not TPlatformServices.Current.SupportsPlatformService(IFMXMenuService, Original) then
-    Exit;
-  GServiceObject := TWaylandMenuService.Create(Original);
+  GServiceObject := TWaylandMenuService.Create;
   GService := GServiceObject;
-  TPlatformServices.Current.RemovePlatformService(IFMXMenuService);
   TPlatformServices.Current.AddPlatformService(IFMXMenuService, GService);
 end;
 
@@ -868,15 +854,6 @@ begin
     GServiceObject.Retire(View, False);
 end;
 
-procedure InitializeMenus;
-begin
-  if Assigned(GPreviousInit) then
-    GPreviousInit;
-  // Core platform services are registered after this unit's initialization in the FMUX dependency cycle.
-  // Install before forms read their TMainMenu/TMenuItem fields and cache IFMXMenuService.
-  InstallWaylandMenuService;
-end;
-
 function WaylandMainMenuBar(Model: TMainMenu): TMenuBar;
 var
   View: TFireLinuxMainMenuView;
@@ -886,9 +863,8 @@ begin
     Result := View.MenuBar;
 end;
 
-// FMXLinux's FmuxMotion calls CheckMenuClick and then MouseDown on the
-// same popup. A synchronous Click can run ShowModal and free that form
-// before MouseDown. Consume menu commands here, just like keyboard activation.
+// A synchronous menu command can run ShowModal and free the popup.
+// Consume the press before the window service sends MouseDown to that form.
 function HandlePopupMenuPress(const ScreenPos: TPointF): Boolean;
 var
   View: IMenuView;
@@ -937,16 +913,8 @@ begin
 end;
 
 initialization
-  GPreviousInit := TProcedure(InitProc);
-  InitProc := @InitializeMenus;
-
 finalization
-  if InitProc = @InitializeMenus then
-    InitProc := @GPreviousInit;
-  if TPlatformServices.Current <> nil then
-    TPlatformServices.Current.RemovePlatformService(IFMXMenuService);
   GService := nil;
   GServiceObject := nil;
 
 end.
-

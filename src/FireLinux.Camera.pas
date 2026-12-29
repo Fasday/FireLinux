@@ -3,12 +3,18 @@ unit FireLinux.Camera;
 
 interface
 
+uses FireLinux.Api;
+
+procedure Enumerate(Callback: TCaptureDeviceProc; UserData: Pointer); cdecl;
+function StartCapture(Device: Pointer; Callback: TSampleReadyProc; UserData: Pointer): Boolean; cdecl;
+function StopCapture(Device: Pointer): Boolean; cdecl;
+
 procedure AssignCameraApi;
 
 implementation
 
 uses
-  System.Classes, System.SysUtils, System.Generics.Collections, FMUX.Api,
+  System.Classes, System.SysUtils, System.Generics.Collections,
   FireLinux.V4L2, FireLinux.Posix, FireLinux.Log;
 
 type

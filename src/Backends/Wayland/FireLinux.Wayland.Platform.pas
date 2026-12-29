@@ -45,7 +45,7 @@ type
   /// <summary>What a window is on the Wayland side.</summary>
   TWlWindowKind = (Toplevel, Popup);
 
-  /// <summary>State of a toplevel (the values of TFmuxWindowState / FMX TWindowState).</summary>
+  /// <summary>State of a toplevel, in the same order as FMX TWindowState.</summary>
   TWlWindowState = (Normal, Minimized, Maximized);
 
   /// <summary>Kinds of pointer events delivered to windows.</summary>
@@ -132,6 +132,8 @@ type
     FDisplay: TWlDisplay;
     FKind: TWlWindowKind;
     FSurface: Pwl_surface;
+    FSurfaceExposed: Boolean;
+    FDirectPaint: PRasterFrame;
     FXdgSurface: Pxdg_surface;
     FToplevel: Pxdg_toplevel;
     FPopup: Pxdg_popup;
@@ -234,6 +236,10 @@ type
     // Show was called once: the size is the window's from then on (before, FMX keeps the program's to itself and
     // sets it at the first show).
     FShownOnce: Boolean;
+    procedure EnsureSurface;
+    procedure DestroySurface;
+    procedure CreateDecoSurface;
+    procedure DestroyDecoSurface;
     procedure ApplySizeHints;
     procedure ApplyIcon;
     function FullscreenOutput: Pwl_output;
@@ -282,6 +288,7 @@ type
     /// <summary>Paint ADirty (logical coordinates) into AFrame; set AFrame.Drawn when the frame was drawn.</summary>
     procedure DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF); virtual;
     function DirectFormEnabled: Boolean; virtual;
+    procedure DoReleaseSurface; virtual;
     /// <summary>The compositor changed the size (Width/Height are already the new ones).</summary>
     procedure DoResized; virtual;
     /// <summary>The compositor placed a popup elsewhere than requested (Origin is already the new one).</summary>
@@ -319,6 +326,8 @@ type
     procedure Show;
     /// <summary>Unmaps the window (and its popups).</summary>
     procedure Hide;
+    /// <summary>Returns a surface whose identity must be preserved until handle destruction.</summary>
+    function NativeSurface: Pwl_surface;
     /// <summary>Sets the virtual position and the size (logical pixels).</summary>
     procedure SetBounds(const AX, AY: Single; const AWidth, AHeight: Integer);
     /// <summary>Sets the size (logical pixels).</summary>
@@ -390,6 +399,7 @@ type
     /// <summary>The window currently draws its own decorations.</summary>
     property Csd: Boolean read FCsd;
     property Kind: TWlWindowKind read FKind;
+    // Internal, borrowed only until Hide. External users receive NativeSurface.
     property Surface: Pwl_surface read FSurface;
     property XdgSurface: Pxdg_surface read FXdgSurface;
     property Toplevel: Pxdg_toplevel read FToplevel;
@@ -502,6 +512,7 @@ type
     FTextApply: TProc<TWaylandTextBatch>;
     FTextCancel: TProc;
     FGlobals: TStringList;
+    FWSLg: Boolean;
     FOutputs: TObjectList<TWlOutput>;
     FXdgOutputManager: Pwl_proxy;
     FXdgOutputManagerName: UInt32;
@@ -607,7 +618,7 @@ type
     procedure DrainWake;
     function WindowFromSurface(const ASurface: Pwl_surface): TWlWindow;
     procedure ForgetContacts(W: TWlWindow);
-    procedure RemoveWindow(const AWindow: TWlWindow);
+    procedure ForgetWindowInput(const AWindow: TWlWindow);
     procedure ApplyCursor;
     function LoadCursorTheme: Boolean;
     procedure HandleKeymap(const AFormat: UInt32; const AFd: Integer; const ASize: UInt32);
@@ -677,6 +688,7 @@ type
     function BeginDrag(Window: TWlWindow; const Data: TWlDragData; const OnEnd: TProc<TWlDragOperation>; const Image: TWlDragImage): Boolean;
     procedure CancelDrag;
     property Display: Pwl_display read FDisplay;
+    property IsWSLg: Boolean read FWSLg;
     property Compositor: Pwl_compositor read FCompositor;
     property Shm: Pwl_shm read FShm;
     property WmBase: Pxdg_wm_base read FWmBase;
@@ -1981,22 +1993,69 @@ begin
   FHeight := 1;
   FScale := 1;
   FIntScale := 1;
-  FLastBufferScale := 1;
   FDirty := TRectF.Empty;
   FCapabilityBits := $FFFFFFFF;
   FDecorated := True;
-  FSurface := wl_compositor_create_surface(ADisplay.FCompositor);
-  // The listener's data is the proxy's user data: WindowFromSurface finds the window through it.
-  wl_surface_add_listener(FSurface, @CSurfaceListener, Self);
-  if ADisplay.FFractionalScaleManager <> nil then
-  begin
-    FFractional := wp_fractional_scale_manager_v1_get_fractional_scale(ADisplay.FFractionalScaleManager, FSurface);
-    wp_fractional_scale_v1_add_listener(FFractional, @CFractionalListener, Self);
-    if ADisplay.FViewporter <> nil then
-      FViewport := wp_viewporter_get_viewport(ADisplay.FViewporter, FSurface);
-  end;
+  EnsureSurface;
   ADisplay.FWindows.Add(Self);
   UpdateScale;
+end;
+
+procedure TWlWindow.EnsureSurface;
+begin
+  if FSurface <> nil then
+    Exit;
+  FSurface := wl_compositor_create_surface(FDisplay.FCompositor);
+  if FSurface = nil then
+    raise Exception.Create('FireLinux: cannot create a Wayland surface');
+  // The listener's data is the proxy's user data: WindowFromSurface finds the window through it.
+  wl_surface_add_listener(FSurface, @CSurfaceListener, Self);
+  FLastBufferScale := 1;
+  FOpaqueWidth := 0;
+  FOpaqueHeight := 0;
+  if FDisplay.FFractionalScaleManager <> nil then
+  begin
+    FFractional := wp_fractional_scale_manager_v1_get_fractional_scale(FDisplay.FFractionalScaleManager, FSurface);
+    wp_fractional_scale_v1_add_listener(FFractional, @CFractionalListener, Self);
+    if FDisplay.FViewporter <> nil then
+      FViewport := wp_viewporter_get_viewport(FDisplay.FViewporter, FSurface);
+  end;
+  if FCsd then
+    CreateDecoSurface;
+  if FShownOnce then
+    FDisplay.FScaleDirty := True;
+  // FMX can focus an edit while its form is still hidden.
+  if (FDisplay.FTextInputWindow = Self) and (FDisplay.FTextInput <> nil) then
+    FDisplay.FTextInput.SetTarget(FSurface, FDisplay.FTextState, FDisplay.FTextApply, FDisplay.FTextCancel);
+end;
+
+function TWlWindow.NativeSurface: Pwl_surface;
+begin
+  // A presenter may cache the pointer before opting in, or between two presentations.
+  EnsureSurface;
+  FSurfaceExposed := True;
+  Result := FSurface;
+end;
+
+procedure TWlWindow.DestroySurface;
+begin
+  if FSurface = nil then
+    Exit;
+  DestroyDecoSurface;
+  if FViewport <> nil then
+  begin
+    wp_viewport_destroy(FViewport);
+    FViewport := nil;
+  end;
+  if FFractional <> nil then
+  begin
+    wp_fractional_scale_v1_destroy(FFractional);
+    FFractional := nil;
+  end;
+  wl_surface_destroy(FSurface);
+  FSurface := nil;
+  FFractionalScale := 0;
+  FPreferredIntScale := 0;
 end;
 
 destructor TWlWindow.Destroy;
@@ -2013,23 +2072,17 @@ begin
         W.FParent := nil;
         W.SetTransientParent;
       end;
-    FDisplay.RemoveWindow(Self);
+    FDisplay.ForgetWindowInput(Self);
+    FDisplay.FWindows.Remove(Self);
     if FFrameCallback <> nil then
       wl_callback_destroy(FFrameCallback);
-    DisableCsd;
     DestroyRole;
-    if FViewport <> nil then
-      wp_viewport_destroy(FViewport);
-    if FFractional <> nil then
-      wp_fractional_scale_v1_destroy(FFractional);
+    DestroySurface;
   end;
   FDecoBuffers.Free;
   FBuffers.Free;
-  if (FSurface <> nil) and (FDisplay <> nil) and not GDisconnected then
-  begin
-    wl_surface_destroy(FSurface);
+  if (FDisplay <> nil) and not GDisconnected then
     FDisplay.Flush;
-  end;
   FEnteredOutputs.Free;
   inherited;
 end;
@@ -2053,6 +2106,10 @@ end;
 function TWlWindow.DirectFormEnabled: Boolean;
 begin
   Result := False;
+end;
+
+procedure TWlWindow.DoReleaseSurface;
+begin
 end;
 
 procedure TWlWindow.DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF);
@@ -2201,6 +2258,15 @@ begin
     EnableCsd;
 end;
 
+procedure TWlWindow.CreateDecoSurface;
+begin
+  FDecoSurface := wl_compositor_create_surface(FDisplay.FCompositor);
+  wl_surface_add_listener(FDecoSurface, @CDecoSurfaceListener, Self);
+  FDecoSubsurface := wl_subcompositor_get_subsurface(FDisplay.FSubcompositor, FDecoSurface, FSurface);
+  wl_subsurface_place_below(FDecoSubsurface, FSurface);
+  FDecoDirty := True;
+end;
+
 procedure TWlWindow.EnableCsd;
 var
   OldInsets: TRect;
@@ -2208,17 +2274,31 @@ begin
   if FCsd or not FDecorated or (FDisplay.FSubcompositor = nil) or not DecoEnvAllowed then
     Exit;
   OldInsets := DecorationInsets;
-  FDecoSurface := wl_compositor_create_surface(FDisplay.FCompositor);
-  wl_surface_add_listener(FDecoSurface, @CDecoSurfaceListener, Self);
-  FDecoSubsurface := wl_subcompositor_get_subsurface(FDisplay.FSubcompositor, FDecoSurface, FSurface);
-  wl_subsurface_place_below(FDecoSubsurface, FSurface);
+  if FSurface <> nil then
+    CreateDecoSurface;
   FCsd := True;
-  FDecoDirty := True;
   FGeometryW := -1;
   if not FChangingDecorations then
     DoDecorationChanged(OldInsets);
   ApplySizeHints;
   InvalidateAll;
+end;
+
+procedure TWlWindow.DestroyDecoSurface;
+begin
+  // Keep the frame policy and insets while the content surface is unmapped.
+  if FDecoSurface = nil then
+    Exit;
+  if FDisplay.FPointerWindow = Self then
+    FDisplay.FPointerOnDeco := False;
+  wl_subsurface_destroy(FDecoSubsurface);
+  FDecoSubsurface := nil;
+  wl_surface_destroy(FDecoSurface);
+  FDecoSurface := nil;
+  FDecoBuffers.Clear;
+  FDecoHover := TWlDecoPart.None;
+  FDecoPressed := TWlDecoPart.None;
+  FDecoLastClick := 0;
 end;
 
 procedure TWlWindow.DisableCsd;
@@ -2229,13 +2309,7 @@ begin
     Exit;
   OldInsets := DecorationInsets;
   FCsd := False;
-  if FDisplay.FPointerWindow = Self then
-    FDisplay.FPointerOnDeco := False;
-  wl_subsurface_destroy(FDecoSubsurface);
-  FDecoSubsurface := nil;
-  wl_surface_destroy(FDecoSurface);
-  FDecoSurface := nil;
-  FDecoBuffers.Clear;
+  DestroyDecoSurface;
   FGeometryW := -1;
   if not FChangingDecorations then
     DoDecorationChanged(OldInsets);
@@ -3112,6 +3186,7 @@ begin
     FMapped := False;
     Exit;
   end;
+  EnsureSurface;
   if UsePopup then
     CreatePopupRole
   else
@@ -3195,6 +3270,8 @@ begin
 end;
 
 procedure TWlWindow.Hide;
+var
+  Owner: TWlDisplay;
 begin
   if not FVisible then
     Exit;
@@ -3225,6 +3302,12 @@ begin
     FXdgSurface := nil;
   end;
   FLastFrame := nil;
+  // A FIFO swapchain can still be waiting for a frame callback when the window
+  // is unmapped. That callback may never arrive after the role is destroyed.
+  if FDirectPaint <> nil then
+    FDirectPaint.NativeWindow := nil;
+  if not FExternalPresentation then
+    DoReleaseSurface;
   wl_surface_attach(FSurface, nil, 0, 0);
   wl_surface_commit(FSurface);
   // A toplevel's role objects go too (as GTK does), and Show makes new ones: xdg-shell has the unmapped toplevel do
@@ -3232,8 +3315,23 @@ begin
   // again stayed invisible: no paint without a configure).
   if FToplevel <> nil then
     DestroyRole;
-  FDisplay.Flush;
-  FDisplay.ForgetContacts(Self);
+  // WSLg keeps the RAIL window on the Windows desktop until wl_surface.destroy.
+  // Never invalidate a surface handed out through the native window contract.
+  Owner := FDisplay;
+  if Owner.FWSLg and not FExternalPresentation and not FSurfaceExposed then
+  begin
+    // Dropping a drag or resetting physical keys can run application callbacks.
+    Owner.ForgetWindowInput(Self);
+    if not Owner.FWindows.Contains(Self) or FVisible then
+      Exit;
+    if not FSurfaceExposed and not FExternalPresentation then
+    begin
+      DestroySurface;
+      FDeferredPaintAt := 0;
+    end;
+  end;
+  Owner.Flush;
+  Owner.ForgetContacts(Self);
   DoTouch(TWlTouchEvent.Cancel, 0, TPointF.Zero);
 end;
 
@@ -3449,6 +3547,7 @@ end;
 
 procedure TWlWindow.PaintNow;
 var
+  Owner: TWlDisplay;
   Buf: TWlBuffer;
   WasLastFrame: Boolean;
   Frame: TRasterFrame;
@@ -3470,6 +3569,7 @@ begin
     end;
     Exit;
   end;
+  Owner := FDisplay;
   BW := BufferWidth;
   BH := BufferHeight;
   Dirty := FDirty;
@@ -3484,7 +3584,7 @@ begin
     FDirty := TRectF.Empty;
     ApplySurfaceState;
     DoPaint(@Frame, Dirty);
-    if FVisible and not FMapped then
+    if Owner.Windows.Contains(Self) and FConfigured and not FMapped then
     begin
       // The presenter has committed the first frame by now (FastCanvas waits for it before FMX's paint returns).
       FMapped := True;
@@ -3507,9 +3607,14 @@ begin
     end;
     Frame.NativeDisplay := FDisplay.Display;
     Frame.NativeWindow := FSurface;
-    var Owner := FDisplay;
-    DoPaint(@Frame, Dirty);
-    if not Owner.Windows.Contains(Self) or not FVisible then
+    FDirectPaint := @Frame;
+    try
+      DoPaint(@Frame, Dirty);
+    finally
+      if Owner.Windows.Contains(Self) then
+        FDirectPaint := nil;
+    end;
+    if not Owner.Windows.Contains(Self) or not FConfigured or (Frame.NativeWindow = nil) then
       Exit;
     if not Frame.Drawn then
     begin
@@ -3536,7 +3641,7 @@ begin
   Frame.Bits := Buf.Data;
   Frame.Stride := Buf.Stride;
   DoPaint(@Frame, Dirty);
-  if not FVisible then
+  if not Owner.Windows.Contains(Self) or not FConfigured then
     Exit;
   ApplySurfaceState;
   if not Frame.Drawn then
@@ -3607,6 +3712,8 @@ procedure TWlWindow.SetExternalPresentation(const AValue: Boolean);
 begin
   if AValue = FExternalPresentation then
     Exit;
+  if AValue then
+    EnsureSurface;
   FExternalPresentation := AValue;
   WlLog(TWlLogLevel.Debug, 'external presentation of "%s": %s', [FTitle, BoolToStr(AValue, True)]);
   // A viewport maps any buffer to the window's logical size: the presenter's buffers need not match the buffer
@@ -3935,6 +4042,13 @@ begin
 end;
 
 destructor TWlDisplay.Destroy;
+
+  procedure ReleaseProxy(Proxy: Pointer);
+  begin
+    if Proxy <> nil then
+      wl_proxy_destroy(Pwl_proxy(Proxy));
+  end;
+
 var
   W: TWlWindow;
 begin
@@ -3989,6 +4103,22 @@ begin
       wl_cursor_theme_destroy(FCursorTheme);
     FOutputs.Clear;
     DestroyXdgProxy(FXdgOutputManager);
+    // Disconnect frees the socket, but libwayland leaves registry bindings to the client.
+    // Release them locally: owners may still hold windows with live xdg_surface roles.
+    ReleaseProxy(FExporter);
+    ReleaseProxy(FActivation);
+    ReleaseProxy(FIconManager);
+    ReleaseProxy(FDecorationManager);
+    ReleaseProxy(FCursorShapeManager);
+    ReleaseProxy(FFractionalScaleManager);
+    ReleaseProxy(FViewporter);
+    ReleaseProxy(FDataDeviceManager);
+    ReleaseProxy(FSeat);
+    ReleaseProxy(FWmBase);
+    ReleaseProxy(FShm);
+    ReleaseProxy(FSubcompositor);
+    ReleaseProxy(FCompositor);
+    ReleaseProxy(FRegistry);
     wl_display_flush(FDisplay);
     wl_display_disconnect(FDisplay);
     FDisplay := nil;
@@ -4107,7 +4237,9 @@ var
   O: TWlOutput;
 begin
   FGlobals.Add(AInterface + ':' + AVersion.ToString);
-  if AInterface = 'wl_compositor' then
+  if AInterface = 'weston_rdprail_shell' then
+    FWSLg := True
+  else if AInterface = 'wl_compositor' then
   begin
     FCompositorVersion := Min(AVersion, 6);
     FCompositor := wl_registry_bind(FRegistry, AName, @wl_compositor_interface, FCompositorVersion);
@@ -4684,7 +4816,7 @@ begin
       FContacts.Remove(Id);
 end;
 
-procedure TWlDisplay.RemoveWindow(const AWindow: TWlWindow);
+procedure TWlDisplay.ForgetWindowInput(const AWindow: TWlWindow);
 begin
   ForgetContacts(AWindow);
   EndTextInput(AWindow, False);
@@ -4697,22 +4829,25 @@ begin
   end;
   if FDragSourceWindow = AWindow then
     CancelDrag;
-  FWindows.Remove(AWindow);
   if FPopupInputWindow = AWindow then
   begin
     FPopupInputWindow := nil;
     FPopupInputSerial := 0;
   end;
   if FPointerWindow = AWindow then
+  begin
     FPointerWindow := nil;
+    FPointerOnDeco := False;
+    FButtons := 0;
+  end;
   if FKeyboardWindow = AWindow then
   begin
     StopKeyRepeat;
-    if Assigned(FOnPhysicalKey) then
-      FOnPhysicalKey(0, False);
     FKeyboardWindow := nil;
     if FTextInput <> nil then
       FTextInput.KeyboardFocus(nil);
+    if Assigned(FOnPhysicalKey) then
+      FOnPhysicalKey(0, False);
   end;
   if FActivationSource = AWindow then
     FActivationSource := nil;
@@ -4721,7 +4856,10 @@ begin
   if FLastClickWindow = AWindow then
     FLastClickWindow := nil;
   if FPressWindow = AWindow then
+  begin
     FPressWindow := nil;
+    FPressButtons := 0;
+  end;
   if FMoveWindow = AWindow then
     FMoveWindow := nil;
 end;

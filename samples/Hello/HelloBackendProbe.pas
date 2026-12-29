@@ -111,7 +111,7 @@ implementation
 
 uses
 {$IFDEF LINUX}
-  FMUX.Api,
+  FireLinux.Api,
 {$ENDIF}
   System.UIConsts, System.DateUtils, System.IOUtils, FMX.Platform,
   FMX.DialogService.Sync, FMX.Dialogs;
@@ -119,7 +119,7 @@ uses
 function BackendName: string;
 begin
 {$IFDEF LINUX}
-  if Assigned(FMUX.Api.IsWayland) and FMUX.Api.IsWayland() then
+  if FireLinux.Api.IsWayland then
     Result := 'Wayland'
   else
     Result := 'X11';

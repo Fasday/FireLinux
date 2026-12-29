@@ -2,33 +2,34 @@
 
 interface
 
+uses System.Types, FireLinux.DialogTypes;
+
+function ParseFilter(const AFilter: string): TArray<TFireLinuxFileFilter>;
+function ApplicationVersion: string;
+procedure CanvasDrawBitmap(Ctx, Bitmap: Pointer; Src, Dst: TRectF; Opacity: Single; HighSpeed: Boolean); cdecl;
+
 procedure AssignSharedFmuxApi;
 
 implementation
 
 uses
-  System.SysUtils, System.Types, System.UITypes, System.Math, FMX.Dialogs,
-  FMX.DialogHelper, FMUX.Api, FireLinux.Cairo, FireLinux.Log, FireLinux.OpenGL,
-  FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.DialogTypes,
-  FireLinux.FontManager, FireLinux.Ime, FireLinux.Shell, FireLinux.Input,
+  System.SysUtils, System.UITypes, System.Math, FMX.Dialogs,
+  FMX.DialogHelper, FireLinux.Api, FireLinux.Cairo, FireLinux.Log, FireLinux.Bitmaps,
+  FireLinux.RasterFrame, FireLinux.Dialogs, FireLinux.Backend,
+  FireLinux.FontManager, FireLinux.Shell,
   FireLinux.Printing, FireLinux.Camera, FireLinux.LegacyMenus;
 
+function ApplicationVersion: string;
 var
-  GVersionInfo: TFmuxVersionInfo;
+  Version: TFmuxVersionInfo;
+begin
+  FmuxGetVersionInfo(Version);
+  Result := Format('%d.%d.%d', [Version.Major, Version.Minor, Version.Build]);
+end;
 
 procedure SetLog(Log: TFmuxLog); cdecl;
 begin
   SetWlLogHandler(Log);
-end;
-
-procedure GetVersionInfo(var VI: TFmuxVersionInfo); cdecl;
-begin
-  VI := GVersionInfo;
-end;
-
-procedure SetVersionInfo(var VI: TFmuxVersionInfo); cdecl;
-begin
-  GVersionInfo := VI;
 end;
 
 function IsBroadway: Boolean; cdecl;
@@ -36,86 +37,12 @@ begin
   Result := False;
 end;
 
-function HasWebViewAdapter: Boolean; cdecl;
+function CaptureDesktop: Pointer; cdecl;
 begin
-  // FMXLinux 1.82 reports False via Application.HandleException while
-  // streaming a form. Creating that error dialog can re-enter browser
-  // creation through TAfterCreateFormHandle before FWeb is assigned.
-  Result := True;
-end;
-
-function CreateWebViewPlaceholder(Data: Pointer; var Callbacks: TFmuxWebViewCallbacks): Pointer; cdecl;
-begin
-  // TLinuxWebBrowserService guards native calls with FWebView <> nil.
-  // Never expose a dummy pointer as an IWebKit2GTK WebKitWebView.
-  Result := nil;
-  WlLogOnce('webview-placeholder', 'TWebBrowser is a placeholder. Embedded web content is unavailable.');
-end;
-
-function HasMediaAdapter: Boolean; cdecl;
-begin
-  // FMXLinux 1.82 sends a VLC installation error to Application.HandleException
-  // on every FileName assignment if this check fails.
-  Result := True;
-end;
-
-function CreateMediaPlaceholder(FileName: PChar): Pointer; cdecl;
-begin
-  // TLinuxMedia reports Unavailable and skips playback for a nil handle.
-  Result := nil;
-  WlLogOnce('media-placeholder', 'TMediaPlayer is a placeholder. Media playback is unavailable.');
-end;
-
-procedure DestroyMediaPlaceholder(Media: Pointer); cdecl;
-begin
-  // TLinuxMedia.Destroy calls this even for a nil handle.
+  Result := Driver.TakeScreenshot;
 end;
 
 {$REGION 'Bitmaps and the paint context'}
-
-function BitmapCreate(Width, Height: Integer; Bits: Pointer): Pointer; cdecl;
-var
-  B: PFmuxBitmap;
-begin
-  New(B);
-  B.Width := Max(0, Width);
-  B.Height := Max(0, Height);
-  B.OwnsData := Bits = nil;
-  if B.OwnsData then
-    B.Data := AllocMem(NativeInt(B.Width) * B.Height * 4)
-  else
-    B.Data := Bits;
-  Result := B;
-end;
-
-procedure BitmapDestroy(Bitmap: Pointer); cdecl;
-var
-  B: PFmuxBitmap;
-begin
-  B := Bitmap;
-  if B = nil then
-    Exit;
-  if B.OwnsData then
-    FreeMem(B.Data);
-  Dispose(B);
-end;
-
-procedure GetBitmapInfo(Bitmap: Pointer; var Width, Height: Integer; var Data: Pointer); cdecl;
-var
-  B: PFmuxBitmap;
-begin
-  B := Bitmap;
-  if B = nil then
-  begin
-    Width := 0;
-    Height := 0;
-    Data := nil;
-    Exit;
-  end;
-  Width := B.Width;
-  Height := B.Height;
-  Data := B.Data;
-end;
 
 /// Source-over of premultiplied ASrc with opacity AOpacity (0..256) onto ADst.
 function Blend(const ADst, ASrc: Cardinal; const AOpacity: Cardinal): Cardinal; inline;
@@ -220,33 +147,10 @@ end;
 {$REGION 'Dialogs'}
 
 const
-  CDialogButtonBits: array[TMsgDlgBtn] of Integer = (FMUX_BTN_Yes, FMUX_BTN_No, FMUX_BTN_OK, FMUX_BTN_Cancel,
-    FMUX_BTN_Abort, FMUX_BTN_Retry, FMUX_BTN_Ignore, FMUX_BTN_All, FMUX_BTN_NoToAll, FMUX_BTN_YesToAll,
-    FMUX_BTN_Help, FMUX_BTN_Close);
-
-function MessageDialog(AMessage: PChar; DlgType, Buttons: Integer): Integer; cdecl;
-var
-  Btns: TMsgDlgButtons;
-  B, Default: TMsgDlgBtn;
-begin
-  // FMX passes no default button: the first affirmative one is.
-  Btns := [];
-  for B := Low(TMsgDlgBtn) to High(TMsgDlgBtn) do
-    if Buttons and CDialogButtonBits[B] <> 0 then
-      Include(Btns, B);
-  if Btns = [] then
-    Btns := [TMsgDlgBtn.mbOK];
-  Default := TMsgDlgBtn.mbOK;
-  for B in [TMsgDlgBtn.mbOK, TMsgDlgBtn.mbYes, TMsgDlgBtn.mbRetry, TMsgDlgBtn.mbIgnore, TMsgDlgBtn.mbClose] do
-    if B in Btns then
-    begin
-      Default := B;
-      Break;
-    end;
-  // The backend's message dialog: by default FMX's own dialog form (FMX.DialogHelper), modal.
-  Result := GetFireLinuxDialogBackend.MessageDialog(string(AMessage),
-    TMsgDlgType(EnsureRange(DlgType, Ord(Low(TMsgDlgType)), Ord(High(TMsgDlgType)))), Btns, Default);
-end;
+  FMUX_FilesDialog_SAVE = 2;
+  FMUX_FilesDialog_FOLDER = 4;
+  FMUX_FilesDialog_MULTY = 8;
+  FMUX_FilesDialog_OVERWRITE = 16;
 
 /// The filters of an FMX filter string: "name|patterns|name|patterns..." with patterns separated by ';'.
 function ParseFilter(const AFilter: string): TArray<TFireLinuxFileFilter>;
@@ -328,52 +232,15 @@ begin
   Result := True;
 end;
 
-function InputQuery(ACaption, APrompt, AValue: PChar; MaxLength: Integer): Boolean; cdecl;
-var
-  Backend: IFireLinuxDialogBackend;
-  Values: TArray<string>;
-begin
-  MessageDialogCheckInUIThread;
-  Result := False;
-  if (AValue = nil) or (MaxLength <= 0) then
-    Exit;
-  Backend := GetFireLinuxDialogBackend;
-  Values := [string(AValue)];
-  if not Backend.InputQuery(string(ACaption), [string(APrompt)], Values) then
-    Exit;
-  if (Length(Values) <> 1) or (Length(Values[0]) >= MaxLength) or Values[0].Contains(#0) then
-    raise EArgumentException.Create('Input result exceeds the FMUX input buffer');
-  Move(PChar(Values[0])^, AValue^, (Length(Values[0]) + 1) * SizeOf(Char));
-  Result := True;
-end;
-
 {$ENDREGION}
 
 procedure AssignSharedFmuxApi;
 begin
-  FMUX.Api.FmuxSetLog := SetLog;
-  FMUX.Api.FmuxGetVersionInfo := GetVersionInfo;
-  FMUX.Api.FmuxSetVersionInfo := SetVersionInfo;
-  FMUX.Api.IsBroadway := IsBroadway;
-  FMUX.Api.FmuxIsWebViewInstalled := HasWebViewAdapter;
-  FMUX.Api.FmuxCreateWebView := CreateWebViewPlaceholder;
-  FMUX.Api.FmuxMediaInstalled := HasMediaAdapter;
-  FMUX.Api.FmuxCreateMedia := CreateMediaPlaceholder;
-  FMUX.Api.FmuxDestroyMedia := DestroyMediaPlaceholder;
-  AssignInputApi;
+  FireLinux.Api.FmuxSetLog := SetLog;
+  FireLinux.Api.IsBroadway := IsBroadway;
+  FireLinux.Api.FmuxTakeScreenshot := CaptureDesktop;
   AssignLegacyMenuApi;
-  FMUX.Api.FmuxBitmapCreate := BitmapCreate;
-  FMUX.Api.FmuxBitmapDestroy := BitmapDestroy;
-  FMUX.Api.FmuxGetBitmapInfo := GetBitmapInfo;
-  FMUX.Api.FmuxCanvasDrawBitmap := CanvasDrawBitmap;
-  FMUX.Api.FmuxMessageDialog := MessageDialog; // partial: FMX's own dialog form (or the dialog backend's)
-  FMUX.Api.FmuxInputQuery := InputQuery; // partial: the dialog backend's (FMX uses its own form anyway)
-  FMUX.Api.FmuxFilesDialog := FilesDialog;
-  FMUX.Api.FmuxCreateSharedContext := CreateSharedOpenGLContext;
-  FMUX.Api.FmuxCreateThreadContext := CreateThreadOpenGLContext;
-  FMUX.Api.FmuxMakeCurrentContext := MakeOpenGLContextCurrent;
-  FMUX.Api.FmuxFlushBuffer := FlushOpenGLBuffer;
-  AssignCairoApi;
+  FireLinux.Api.FmuxFilesDialog := FilesDialog;
   AssignFontApi;
   AssignShellApi;
   AssignPrintingApi;

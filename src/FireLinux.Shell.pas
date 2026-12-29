@@ -4,12 +4,16 @@ unit FireLinux.Shell;
 interface
 
 procedure AssignShellApi;
+procedure OpenFile(FileName: PChar); cdecl;
+procedure OpenUrl(Url: PChar); cdecl;
+function GetFileType(FileName: PChar): PChar; cdecl;
+function GetFileIcon(FileName: PChar; Size: Integer): Pointer; cdecl;
 
 implementation
 
 uses
   System.SysUtils, System.Classes, System.Types, System.IOUtils, System.Math,
-  System.IniFiles, System.Generics.Collections, System.SyncObjs, FMUX.Api,
+  System.IniFiles, System.Generics.Collections, System.SyncObjs, FireLinux.Bitmaps, FireLinux.Api,
   FireLinux.Cairo, FireLinux.CairoApi, FireLinux.Mime, FireLinux.Log;
 
 const
@@ -351,7 +355,7 @@ begin
   Source.Height := H;
   Source.Data := Pointer(Pixels);
   Source.OwnsData := False;
-  Bitmap := FmuxBitmapCreate(Size, Size, nil);
+  Bitmap := BitmapCreate(Size, Size, nil);
   try
     Scale := Size / Max(W, H);
     Dest := RectF(0, 0, W * Scale, H * Scale);
@@ -364,7 +368,7 @@ begin
     end;
     Result := Bitmap;
   except
-    FmuxBitmapDestroy(Bitmap);
+    BitmapDestroy(Bitmap);
     raise;
   end;
 end;
@@ -436,10 +440,10 @@ end;
 
 procedure AssignShellApi;
 begin
-  FMUX.Api.FmuxOpenFile := OpenFile;
-  FMUX.Api.FmuxOpenUrl := OpenUrl;
-  FMUX.Api.FmuxGetFileType := GetFileType;
-  FMUX.Api.FmuxGetFileIcon := GetFileIcon;
+  FireLinux.Api.FmuxOpenFile := OpenFile;
+  FireLinux.Api.FmuxOpenUrl := OpenUrl;
+  FireLinux.Api.FmuxGetFileType := GetFileType;
+  FireLinux.Api.FmuxGetFileIcon := GetFileIcon;
 end;
 
 initialization

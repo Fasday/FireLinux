@@ -3,22 +3,57 @@ unit FireLinux.Printing;
 
 interface
 
+uses System.Types, System.UITypes;
+
+type
+  TPrinterVisitor = procedure(Context, Device: Pointer; Name: PChar); cdecl;
+  TPaperVisitor = procedure(Context: Pointer; Paper: PChar; W, H: Double); cdecl;
+
+const
+  PrinterDPI = 300;
+
+procedure EnumPrinters(Proc: TPrinterVisitor; Data: Pointer); cdecl;
+function IsDefaultPrinter(Printer: Pointer): Boolean; cdecl;
+procedure AddCustomPaperSize(Name: PChar; Width, Height: Double); cdecl;
+procedure EnumPaperSizes(Printer: Pointer; Proc: TPaperVisitor; Data: Pointer; WithMargins: Boolean); cdecl;
+function SelectFormat(Printer: Pointer; Width, Height: Double): Integer; cdecl;
+function GetOrientation: Integer; cdecl;
+procedure SetOrientation(Value: Integer); cdecl;
+procedure SetAlwaysAsk(Value: Integer); cdecl;
+function PrintableSize: TSize;
+function PrintCopies: Integer;
+procedure SetPrintCopies(Value: Integer);
+function BeginDoc(Printer: Pointer; var Ctx: Pointer): Boolean; cdecl;
+function BeginPage(Ctx: Pointer): Boolean; cdecl;
+procedure AbortDoc(Printer: Pointer); cdecl;
+function EndDoc(Printer: Pointer): Boolean; cdecl;
+
+function PageDefaults(var Margin, Minimum: TRect; var Size: TPointF; var Units: TPageMeasureUnits; Options: Integer): Boolean; cdecl;
+function PageSetup(var Margin, Minimum: TRect; var Size: TPointF; var Units: TPageMeasureUnits; Options: Integer): Boolean; cdecl;
+function PrintDialog(var ACollate, APrintToFile: Boolean; var AFromPage, AToPage, ACopies: Integer; AMinPage, AMaxPage: Integer; var APrintRange: TPrintRange; AOptions: Integer; var APrinterIndex: Integer): Boolean; cdecl;
+
 procedure AssignPrintingApi;
 
 // Set a destination for the next job on "Print to File". An empty path restores the save dialog.
 procedure SetPrintOutputFile(const FileName: string);
 
-// FMXLinux 1.82 ignores FmuxEndDoc's Boolean result.
+// Diagnostic for the last submitted job.
 function LastPrintError: string;
 
 implementation
 
 uses
-  System.Classes, System.Types, System.SysUtils, System.UITypes, System.Math,
-  System.IOUtils, System.Generics.Collections, Posix.Stdlib, FMX.Dialogs,
-  FMX.DialogHelper, FMUX.Api, FireLinux.Cairo, FireLinux.DialogTypes,
+  System.Classes, System.SysUtils, System.Math,
+  System.IOUtils, System.Generics.Collections, Posix.Stdlib, Posix.Stdio, Posix.Unistd, FMX.Dialogs,
+  FMX.DialogHelper, FireLinux.Api, FireLinux.Cairo, FireLinux.DialogTypes,
   FireLinux.Dialogs, FireLinux.PrintDialog, FireLinux.Cups, FireLinux.Log,
   FireLinux.Posix;
+
+const
+  FMUX_poPrintToFile = 1;
+  FMUX_poPageNums = 2;
+  FMUX_poSelection = 4;
+  FMUX_poDisablePrintToFile = 32;
 
 type
   TDevice = class
@@ -46,8 +81,6 @@ type
 const
   MMPerInch = 25.4;
   PointsPerInch = 72;
-  // TPrinterLinux multiplies 96 dpi dimensions by 3.125 for the 300 dpi canvas.
-  SettingsDPI = 96;
 
 var
   Devices: TList<TDevice>;
@@ -120,7 +153,7 @@ begin
   end;
 end;
 
-procedure EnumPrinters(Proc: TFmuxPrintersEnum; Data: Pointer); cdecl;
+procedure EnumPrinters(Proc: TPrinterVisitor; Data: Pointer); cdecl;
 var
   D: TDevice;
 begin
@@ -218,7 +251,7 @@ begin
         Result := Result + [I];
 end;
 
-procedure EnumPaperSizes(Printer: Pointer; Proc: TFmuxEnumPaperSizesProc; Data: Pointer; WithMargins: Boolean); cdecl;
+procedure EnumPaperSizes(Printer: Pointer; Proc: TPaperVisitor; Data: Pointer; WithMargins: Boolean); cdecl;
 var
   I: Integer;
   Size: TPointF;
@@ -274,25 +307,24 @@ begin
   AlwaysAsk := Value <> 0;
 end;
 
-function GetPageSettings(var Settings: TFmuxPageSettings): Boolean; cdecl;
-const
-  Scale = SettingsDPI / MMPerInch;
-var
-  Size: TPointF;
+function PrintableSize: TSize;
 begin
-  Size := Papers[PaperIndex].MM;
-  Settings.Margins := RectF(Margins.Left * Scale, Margins.Top * Scale,
-    Margins.Right * Scale, Margins.Bottom * Scale);
-  Settings.Orientation := Orientation;
-  Settings.Width := (Size.X - Margins.Left - Margins.Right) * Scale;
-  Settings.Height := (Size.Y - Margins.Top - Margins.Bottom) * Scale;
+  var Size := Papers[PaperIndex].MM;
+  Result := TSize.Create(Round((Size.X - Margins.Left - Margins.Right) * PrinterDPI / MMPerInch),
+    Round((Size.Y - Margins.Top - Margins.Bottom) * PrinterDPI / MMPerInch));
   if Orientation = 1 then
-  begin
-    Size.X := Settings.Width;
-    Settings.Width := Settings.Height;
-    Settings.Height := Size.X;
-  end;
-  Result := (Settings.Width > 0) and (Settings.Height > 0);
+    Result := TSize.Create(Result.Height, Result.Width);
+end;
+
+function PrintCopies: Integer;
+begin
+  Result := Copies;
+end;
+
+procedure SetPrintCopies(Value: Integer);
+begin
+  if Current = nil then
+    Copies := EnsureRange(Value, 1, 999);
 end;
 
 function UnitScale(Units: TPageMeasureUnits): Double;
@@ -531,9 +563,9 @@ end;
 destructor TJob.Destroy;
 begin
   if Context <> nil then
-    FmuxDestroyContext(Context);
+    DestroyCairoFrame(Context);
   if Document <> nil then
-    FmuxDestroyPDFContext(Document);
+    DestroyPDFContext(Document);
   CloseFd(Fd);
   if Temp <> '' then
     DeleteFile(Temp);
@@ -593,15 +625,20 @@ begin
       Size := Papers[PaperIndex].MM;
       if Orientation = 1 then
         Size := PointF(Size.Y, Size.X);
-      Job.Document := FmuxCreatePDFContext(Job, WriteJob, Size.X * PointsPerInch / MMPerInch,
+      Job.Document := CreatePDFContext(Job, WriteJob, Size.X * PointsPerInch / MMPerInch,
         Size.Y * PointsPerInch / MMPerInch);
       if Job.Document = nil then
         raise EWriteError.Create('Cannot create a PDF surface');
-      Job.Context := FmuxCreateContext(Job.Document);
+      Job.Context := CreateContext(Job.Document);
       if Job.Context = nil then
         raise EWriteError.Create('Cannot create a printer context');
+      // The FMX printer canvas is in 300 dpi pixels. The PDF media box uses points.
       if Orientation = 1 then
-        SetPrintLandscape(Job.Context, Size.Y * PointsPerInch / MMPerInch);
+        SetPrintGeometry(Job.Context, PointsPerInch / PrinterDPI, Margins.Bottom * PointsPerInch / MMPerInch,
+          Margins.Left * PointsPerInch / MMPerInch)
+      else
+        SetPrintGeometry(Job.Context, PointsPerInch / PrinterDPI, Margins.Left * PointsPerInch / MMPerInch,
+          Margins.Top * PointsPerInch / MMPerInch);
       Ctx := Job.Context;
       Result := True;
     except
@@ -638,11 +675,11 @@ begin
     Exit;
   if Failed or not CairoPDFPage(Context) then
     raise EWriteError.Create('Failed to write the printed page');
-  FmuxDestroyContext(Context);
+  DestroyCairoFrame(Context);
   Context := nil;
   if not FinishCairoPDF(Document) then
     raise EWriteError.Create('Failed to finish the PDF');
-  FmuxDestroyPDFContext(Document);
+  DestroyPDFContext(Document);
   Document := nil;
   CloseFd(Fd);
   if Output <> '' then
@@ -725,23 +762,7 @@ end;
 
 procedure AssignPrintingApi;
 begin
-  FMUX.Api.FmuxEnumPrinters := EnumPrinters;
-  FMUX.Api.FmuxIsDefaultPrinter := IsDefaultPrinter;
-  FMUX.Api.FmuxGetPageSettings := GetPageSettings;
-  FMUX.Api.FmuxPrintDialog := PrintDialog;
-  FMUX.Api.FmuxPageSetupDefault := PageDefaults;
-  FMUX.Api.FmuxPageSetupDialog := PageSetup;
-  FMUX.Api.FmuxPrinterRun := PrinterRun;
-  FMUX.Api.FmuxGetOrientation := GetOrientation;
-  FMUX.Api.FmuxSetOrientation := SetOrientation;
-  FMUX.Api.FmuxBeginDoc := BeginDoc;
-  FMUX.Api.FmuxAbortDoc := AbortDoc;
-  FMUX.Api.FmuxEndDoc := EndDoc;
-  FMUX.Api.FmuxBeginPage := BeginPage;
-  FMUX.Api.FmuxEnumPaperSizes := EnumPaperSizes;
-  FMUX.Api.FmuxAddCustomPaperSize := AddCustomPaperSize;
-  FMUX.Api.FmuxSelectFormatByPaperSize := SelectFormat;
-  FMUX.Api.FmuxSetAlwaysAskOutputFile := SetAlwaysAsk;
+  FireLinux.Api.FmuxPrinterRun := PrinterRun;
 end;
 
 initialization

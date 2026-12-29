@@ -139,6 +139,7 @@ type
     class procedure UploadAtlasTile(const Texture: TTexture; Bits: Pointer; const Tile: TRect); static;
     // UI thread: a raster copy is still queued or waiting for the window's next poll.
     function WindowReadbackPending: Boolean;
+    procedure ReleaseWindowSurface;
     function ResolveWindow(Frame: PRasterFrame): Boolean;
     procedure PaintWindow(Frame: PRasterFrame; var Dirty: TRectF; CanvasForm: Boolean; const Paint: TProc);
     property PixelWidth: Cardinal read FPixelWidth;
@@ -365,9 +366,7 @@ var
 
 procedure InstallDefault3D;
 begin
-  // FMXLinux registers the stock service after FmuxInit, then queries
-  // the primary screen scale to register the desktop device.
-  if not DefaultInstalled and TPlatformServices.Current.SupportsPlatformService(IFMXContextService) then
+  if not DefaultInstalled then
   begin
     DefaultInstalled := True;
     SelectContext(GetEnvironmentVariable('FIRELINUX_3D_BACKEND').Trim.ToLower);
@@ -560,11 +559,8 @@ begin
   CreateBuffer;
 end;
 
-destructor TVulkanContext.Destroy;
-var
-  Sampler: VkSampler;
+procedure TVulkanContext.ReleaseWindowSurface;
 begin
-  FreeBuffer;
   if FSwapchain <> nil then
   begin
     TMonitor.Enter(VulkanDevice);
@@ -574,6 +570,14 @@ begin
       TMonitor.Exit(VulkanDevice);
     end;
   end;
+end;
+
+destructor TVulkanContext.Destroy;
+var
+  Sampler: VkSampler;
+begin
+  FreeBuffer;
+  ReleaseWindowSurface;
   for Sampler in FSamplers do
     if Sampler <> 0 then
       vkDestroySampler(VulkanDevice.Handle, Sampler, nil);
@@ -2007,7 +2011,6 @@ begin
 end;
 
 initialization
-  InstallDefault3D;
 
 finalization
   WhiteRef := nil;

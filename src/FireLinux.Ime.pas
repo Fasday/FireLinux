@@ -5,6 +5,8 @@ interface
 uses
   FMX.Text;
 
+procedure RegisterTextInput;
+
 procedure SetFireLinuxPreeditFormat(Service: TTextService; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
 
 implementation
@@ -14,7 +16,7 @@ uses
   FMX.Controls, FMX.Edit, FMX.Edit.Style.New, FMX.Forms, FMX.Graphics, FMX.Memo,
   FMX.Memo.Style.New, FMX.Platform, FMX.Platform.Linux, FMX.Presentation.Factory,
   FMX.Presentation.Style, FMX.Text.IMERender, FMX.Text.TextEditor,
-  FMX.TextLayout, FMX.Types, FMUX.Api;
+  FMX.TextLayout, FMX.Types, FireLinux.Backend;
 
 type
   TFireLinuxTextService = class(TTextService)
@@ -64,9 +66,6 @@ type
   protected
     function CreateEditor: TTextEditor; override;
   end;
-
-var
-  GPreviousInit: TProcedure;
 
 procedure SetFireLinuxPreeditFormat(Service: TTextService; Cursor: Integer; const Attributes: TArray<TMarkedTextAttribute>);
 begin
@@ -193,7 +192,7 @@ begin
     Exit;
   FForm := TCommonCustomForm(Control.Root.GetObject);
   FWindow := TLinuxWindowHandle(FormHandle).Window;
-  FmuxImeEnterControl(FWindow, StartPreedit, ChangePreedit, CommitPreedit, Control.AbsoluteRect.Round, Self);
+  Driver.ImeEnterControl(FWindow, StartPreedit, ChangePreedit, CommitPreedit, Control.AbsoluteRect.Round, Self);
 end;
 
 procedure TFireLinuxTextService.ExitControl(const FormHandle: TWindowHandle);
@@ -204,14 +203,14 @@ begin
   FWindow := nil;
   FForm := nil;
   if Window <> nil then
-    FmuxImeExitControl(Window);
+    Driver.ImeExitControl(Window);
   EndComposition;
 end;
 
 procedure TFireLinuxTextService.CaretPositionChanged;
 begin
   if FWindow <> nil then
-    FmuxImeSetCaretPos(CaretPosition);
+    Driver.ImeSetCaretPos(CaretPosition);
 end;
 
 procedure TFireLinuxTextService.UpdateCaretVisibility;
@@ -366,42 +365,18 @@ begin
     CaretPosition.X, MarketTextAttributes);
 end;
 
-procedure InstallIme;
+procedure RegisterTextInput;
 var
-  Service: IFMXTextService;
-  Services: TPlatformServices;
   Factory: TPresentationProxyFactory;
 begin
-  Services := TPlatformServices.Current;
-  if Services.SupportsPlatformService(IFMXTextService, Service) and
-    (Service.GetTextServiceClass.ClassName = 'TLinuxTextService') then
-  begin
-    Services.RemovePlatformService(IFMXTextService);
-    Services.AddPlatformService(IFMXTextService, TFireLinuxTextPlatformService.Create);
-    Factory := TPresentationProxyFactory.Current;
-    if Factory.FindPresentationProxyClass(Factory.GeneratePresentationName(TEdit, TControlType.Styled)) =
-      TStyledPresentationProxy<TStyledEdit>then
-      Factory.Replace(TEdit, TControlType.Styled, TStyledPresentationProxy<TFireLinuxStyledEdit>);
-    if Factory.FindPresentationProxyClass(Factory.GeneratePresentationName(TMemo, TControlType.Styled)) =
-      TStyledPresentationProxy<TStyledMemo>then
-      Factory.Replace(TMemo, TControlType.Styled, TStyledPresentationProxy<TFireLinuxStyledMemo>);
-  end;
+  TPlatformServices.Current.AddPlatformService(IFMXTextService, TFireLinuxTextPlatformService.Create);
+  Factory := TPresentationProxyFactory.Current;
+  if Factory.FindPresentationProxyClass(Factory.GeneratePresentationName(TEdit, TControlType.Styled)) =
+    TStyledPresentationProxy<TStyledEdit> then
+    Factory.Replace(TEdit, TControlType.Styled, TStyledPresentationProxy<TFireLinuxStyledEdit>);
+  if Factory.FindPresentationProxyClass(Factory.GeneratePresentationName(TMemo, TControlType.Styled)) =
+    TStyledPresentationProxy<TStyledMemo> then
+    Factory.Replace(TMemo, TControlType.Styled, TStyledPresentationProxy<TFireLinuxStyledMemo>);
 end;
-
-procedure InitializeIme;
-begin
-  InstallIme;
-  if Assigned(GPreviousInit) then
-    GPreviousInit;
-end;
-
-initialization
-  GPreviousInit := TProcedure(InitProc);
-  InitProc := @InitializeIme;
-
-finalization
-  if InitProc = @InitializeIme then
-    InitProc := @GPreviousInit;
 
 end.
-

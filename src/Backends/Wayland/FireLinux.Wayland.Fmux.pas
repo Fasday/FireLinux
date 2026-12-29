@@ -1,13 +1,10 @@
-﻿/// <summary>The FMUX API (the function pointers of FMUX.Api that FMX for Linux calls) implemented over
-/// FireLinux.Wayland.Platform.</summary>
+﻿/// <summary>FireLinux Wayland display driver.</summary>
 /// <remarks>
-/// <para>Windows: FMX's window handle (TLinuxWindowHandle.Window) is a TFmuxWindow, a TWlWindow that forwards the
-/// Wayland events to the callbacks of TFmuxCreateStruct.</para>
 /// <para>Coordinates: Wayland has no global coordinates. Every window keeps a virtual origin (what FMX set with
 /// SetWindowRect); ClientToScreen/ScreenToClient and the screen positions of mouse events use it, so FMX's own
 /// conversions stay consistent; popups are placed relative to their parent and take the origin the compositor gives
 /// them.</para>
-/// <para>Painting: the paint context handed to FMX (the Ctx of TFmuxPaintCallback, the context handle of the canvas)
+/// <para>Painting: the paint context handed to FMX (the context handle of the canvas)
 /// depends on FMX's canvas. FMX's default Linux canvas (FMX.Canvas.Linux: cairo and Pango, FireLinux.Cairo) gets a
 /// cairo context over the window's retained frame; what changed is then copied into the wl_shm buffer that is
 /// attached to the surface. The Skia raster canvas (GlobalUseSkia) gets the PRasterFrame, renders into an FMUX bitmap
@@ -28,7 +25,7 @@ uses
 type
   EWaylandConnectionError = class(Exception);
 
-/// <summary>Installs the Wayland callbacks into FMUX.Api.</summary>
+/// Selects the Wayland driver and binds optional desktop operations.
 procedure AssignWaylandApi;
 
 implementation
@@ -36,7 +33,7 @@ implementation
 uses
   System.Types, System.Classes, System.UITypes, System.Math, System.Messaging,
   System.Generics.Collections, FMX.Types, FMX.Graphics, FMX.Forms, FMX.Controls,
-  FMX.Platform, FMX.Platform.Linux, FMUX.Api, FireLinux.Log, FireLinux.Posix,
+  FMX.Platform, FMX.Platform.Linux, FMX.Canvas.Linux, FireLinux.Backend, FireLinux.Api, FireLinux.Log, FireLinux.Posix,
   FireLinux.Wayland.Platform, FireLinux.Wayland.Native, FireLinux.Frame,
   FireLinux.SystemFont, FireLinux.Cairo, FireLinux.RasterFrame,
   FireLinux.Dialogs, FireLinux.OpenGL, FireLinux.Vulkan, FireLinux.Form3D,
@@ -48,10 +45,58 @@ uses
   FireLinux.Wayland.RemoteInput;
 
 type
+  TWaylandDriver = class(TDisplayDriver)
+  public
+    class procedure ConnectDisplay; override;
+    class function IsWayland: Boolean; override;
+    class function TakeScreenshot: Pointer; override;
+    class procedure RunLoop(IdleProc: TLoopCallback); override;
+    class procedure StopLoop; override;
+    class function Pump(Timeout: Integer): Boolean; override;
+    class procedure Wake(Proc: TLoopCallback); override;
+    class function AddTimer(Interval: Integer; TimerFunc: TTimerCallback; Data, Code: Pointer): NativeInt; override;
+    class function RemoveTimer(Timer: NativeInt): Boolean; override;
+    class function CreateWindow(const CreateStruct: TWindowBinding): Pointer; override;
+    class procedure DestroyWindow(Wnd: Pointer); override;
+    class procedure SetMainWindow(Wnd: Pointer); override;
+    class procedure ShowWindow(Wnd: Pointer; Show: Boolean); override;
+    class procedure SetWindowState(Wnd: Pointer; AState: TWindowState); override;
+    class procedure SetWindowTitle(Wnd: Pointer; Title: PChar); override;
+    class procedure SetWindowIcon(Wnd: Pointer; Data: Pointer; Size: Integer); override;
+    class procedure ActivateWindow(Wnd: Pointer); override;
+    class procedure WindowSendToBack(Wnd: Pointer); override;
+    class procedure GetClientSize(Wnd: Pointer; var R: TPointF); override;
+    class procedure SetClientSize(Wnd: Pointer; R: TPointF); override;
+    class procedure GetWindowRect(Wnd: Pointer; var R: TRectF); override;
+    class procedure SetWindowRect(Wnd: Pointer; R: TRectF); override;
+    class procedure InvalidateRect(Wnd: Pointer; R: TRectF); override;
+    class procedure ProcessUpdates(Wnd: Pointer); override;
+    class function ClientToScreen(Wnd: Pointer; Point: TPointF): TPointF; override;
+    class function ScreenToClient(Wnd: Pointer; Point: TPointF): TPointF; override;
+    class function GetWindowScale(Wnd: Pointer): Single; override;
+    class function GetWindowFullScreen(Wnd: Pointer): Boolean; override;
+    class procedure SetWindowFullScreen(Wnd: Pointer; AValue: Boolean); override;
+    class procedure SetCapture(Wnd: Pointer); override;
+    class procedure ReleaseCapture(Wnd: Pointer); override;
+    class function GetWindowNativeHandle(Wnd: Pointer): Pointer; override;
+    class function ShowModal(Wnd: Pointer; Proc: TModalCallback): Integer; override;
+    class function GetScreenSize: TPointF; override;
+    class function GetScreenScale: Single; override;
+    class function GetDisplayInfo(DisplayInfo: POutputInfo; Index: Integer): Integer; override;
+    class function GetDisplayFromWindow(Wnd: Pointer): Integer; override;
+    class function GetDisplayFromPoint(Point: TPoint): Integer; override;
+    class function GetMousePos: TPointF; override;
+    class procedure SetCursor(Cursor: Integer); override;
+    class procedure ImeEnterControl(Wnd: Pointer; StartProc, ChangedProc, CommitProc: TPreeditCallback; Rect: TRect; Data: Pointer); override;
+    class procedure ImeExitControl(Wnd: Pointer); override;
+    class procedure ImeSetCaretPos(Value: TPoint); override;
+  end;
+
+type
   /// <summary>An FMX window.</summary>
   TFmuxWindow = class(TWlWindow)
   private
-    FCreate: TFmuxCreateStruct;
+    FCreate: TWindowBinding;
     FInput: IWindowInput;
     FLastDump: Int64;
     FDumpIndex: Integer;
@@ -86,6 +131,7 @@ type
     procedure DoDecorationChanged(const OldInsets: TRect); override;
     procedure DoDrawTitle(const AFrame: PRasterFrame; const ARect: TRect; const ATitle: string; const AActive: Boolean); override;
     function DirectFormEnabled: Boolean; override;
+    procedure DoReleaseSurface; override;
     procedure DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF); override;
     procedure DoResized; override;
     procedure DoMoved; override;
@@ -144,13 +190,8 @@ type
     procedure SetFrameListener(const AHandle: TWindowHandle; const AListener: IFireLinuxWindowFrameListener);
   end;
 
-{$SCOPEDENUMS ON}
-  /// <summary>FMX's default canvas: its cairo canvas (FMX.Canvas.Linux) or another (Skia, a GPU canvas).</summary>
-  TFmuxCanvasKind = (Unknown, Cairo, Other);
-{$SCOPEDENUMS OFF}
-
 var
-  GWakeProc: TFmuxWakeMainThreadProc = nil;
+  GWakeProc: TLoopCallback = nil;
   GMainWindow: TFmuxWindow = nil;
   GCapture: TFmuxWindow;
   // Back to front, independent of the protocol object's creation order.
@@ -161,15 +202,12 @@ var
   GDialogParents: TList<TFmuxWindow> = nil;
   GDumpDir: string;
   GNativeServiceRegistered: Boolean = False;
-  GCanvasKind: TFmuxCanvasKind = TFmuxCanvasKind.Unknown;
   GImeWindow: TFmuxWindow;
   GImeData: Pointer;
-  GImeStart, GImeChanged, GImeCommit: TFmuxImeCommitProc;
+  GImeStart, GImeChanged, GImeCommit: TPreeditCallback;
   GImeComposing: Boolean;
   GDragObject: TDragObject;
   GDragWatch: TDragSourceWatch;
-  GDragService: IFMXDragDropService;
-  GDragServiceRegistered: Boolean;
   GDragImage: TWlDragImage;
   GGeneratedWindow: TFmuxWindow;
   GGeneratedPoint: TPointF;
@@ -178,7 +216,7 @@ var
 
 {$REGION 'Helpers'}
 
-/// The connection; connects on first use (FMX skips FmuxInit when FMUX.Config.DoNotCallFmuxInit is set).
+/// The shared display connection.
 function Disp: TWlDisplay;
 begin
   Result := WlDisplay;
@@ -319,13 +357,18 @@ begin
   ClientChanged := (Width <> FReportedWidth) or (Height <> FReportedHeight);
   FReportedWidth := Width;
   FReportedHeight := Height;
+  var Input := FInput;
   FCreate.BoundsChanged(FCreate.Data, R);
-  if SameSize and ClientChanged and (F.Handle <> nil) then
+  if SameSize and ClientChanged and (Win(Self) <> nil) and (FInput = Input) and (F.Handle <> nil) then
   try
       // FMX resizes its canvas and realigns only when its window rectangle changes size. Here the client area
       // changed in a window of the same size (the decorations came or went): the steps of SetBounds for a new size.
     TFormAccess(F).ResizeHandle;
+    if (Win(Self) = nil) or (FInput <> Input) then
+      Exit;
     TFormAccess(F).Resize;
+    if (Win(Self) = nil) or (FInput <> Input) then
+      Exit;
     TMessageManager.DefaultManager.SendMessage(F, TSizeChangedMessage.Create(TSize.Create(F.Width, F.Height)));
   except
     Application.HandleException(F);
@@ -435,41 +478,29 @@ begin
   end;
 end;
 
-/// True when FMX draws with its cairo canvas (FMX.Canvas.Linux: GlobalUseSkia is False).
-function DefaultCanvasIsCairo: Boolean;
-var
-  C: TClass;
-begin
-  if GCanvasKind = TFmuxCanvasKind.Unknown then
-  begin
-    C := TCanvasManager.DefaultCanvas;
-    if C = nil then
-      Exit(False);
-    GCanvasKind := TFmuxCanvasKind.Other;
-    while C <> nil do
-    begin
-      if C.ClassName = 'TLinuxCanvas' then
-        GCanvasKind := TFmuxCanvasKind.Cairo;
-      C := C.ClassParent;
-    end;
-  end;
-  Result := GCanvasKind = TFmuxCanvasKind.Cairo;
-end;
-
 function TFmuxWindow.DirectFormEnabled: Boolean;
 begin
   Result := not FDirectFailed and DirectForm(FCreate);
+end;
+
+procedure TFmuxWindow.DoReleaseSurface;
+begin
+  if FCreate.GPUSurface then
+    ReleaseFormSurface(FCreate, FReadback);
+  FDirectFrame := False;
 end;
 
 procedure TFmuxWindow.DoPaint(const AFrame: PRasterFrame; const ADirty: TRectF);
 var
   R: TRectF;
 begin
-  if not Assigned(FCreate.PaintCallback) then
+  if not Assigned(FCreate.Paint) then
     Exit;
+  // The paint callback can destroy this window and create another at the same address.
+  var Input := FInput;
   if PaintForm3D(Self, FCreate, AFrame, ADirty, FReadback) then
   begin
-    if Win(Self) = nil then
+    if (Win(Self) = nil) or (FInput <> Input) then
       Exit;
     FDirectFrame := (AFrame.NativeWindow <> nil) and AFrame.Drawn;
     if AFrame.NativeWindow <> nil then
@@ -487,15 +518,17 @@ begin
     if not AFrame.Drawn then
       Exit;
   end
-  else if DefaultCanvasIsCairo then
+  else if TCanvasManager.DefaultCanvas.InheritsFrom(TLinuxCanvas) then
     PaintCairo(AFrame, ADirty)
   else
   begin
     // The Skia raster canvas renders the whole window and copies it into the frame (FmuxCanvasDrawBitmap).
     R := ADirty;
-    FCreate.PaintCallback(FCreate.Data, AFrame, PRectFArray(@R), 1);
+    FCreate.Paint(FCreate.Data, AFrame, R);
   end;
-  FInput.DrawHint(AFrame);
+  if (Win(Self) = nil) or (FInput <> Input) then
+    Exit;
+  Input.DrawHint(AFrame);
   if (GDumpDir <> '') and AFrame.Drawn then
     DumpFrame(AFrame);
 end;
@@ -529,8 +562,10 @@ begin
     D.Intersect(Rect(0, 0, AFrame.Width, AFrame.Height));
   end;
   R := RectF(D.Left / AFrame.Scale, D.Top / AFrame.Scale, D.Right / AFrame.Scale, D.Bottom / AFrame.Scale);
+  // Keep the pixels referenced by Cairo alive through destruction or a nested resize.
+  var Pixels := FRetained;
   try
-    Context := CreateCairoFrame(@FRetained[0], AFrame.Width, AFrame.Height, AFrame.Width * 4, AFrame.Scale);
+    Context := CreateCairoFrame(@Pixels[0], AFrame.Width, AFrame.Height, AFrame.Width * 4, AFrame.Scale);
   except
     on E: Exception do
     begin
@@ -539,10 +574,12 @@ begin
     end;
   end;
   try
-    FCreate.PaintCallback(FCreate.Data, Context, PRectFArray(@R), 1);
+    FCreate.Paint(FCreate.Data, Context, R);
   finally
     DestroyCairoFrame(Context);
   end;
+  if (Win(Self) = nil) or (Pointer(FRetained) <> Pointer(Pixels)) then
+    Exit;
   Inc(FRetainedSerial);
   FDamage[FRetainedSerial mod Length(FDamage)] := D;
   // The buffer holds the frame it was last given (Held), or nothing known: copy what changed since then.
@@ -664,7 +701,7 @@ begin
   if AState = TWlWindowState.Minimized then
     ForgetInput(Self);
   if Assigned(FCreate.StateChanged) then
-    FCreate.StateChanged(FCreate.Data, TFmuxWindowState(Ord(AState)));
+    FCreate.StateChanged(FCreate.Data, TWindowState(Ord(AState)));
 end;
 
 procedure TFmuxWindow.DoActivate(const AActive: Boolean);
@@ -718,7 +755,7 @@ begin
   if (Event = TWlTouchEvent.Cancel) or not InputAllowed(Self) then
     FInput.Cancel
   else
-    FInput.Contact(TFmuxTouchKind(Ord(Event)), Id, Client, Event = TWlTouchEvent.Up);
+    FInput.Contact(TContactAction(Ord(Event)), Id, Client, Event = TWlTouchEvent.Up);
 end;
 
 procedure TFmuxWindow.DoPointer(const AEvent: TWlPointerEvent; const AX, AY: Single; const AState, AWheelDelta: Integer);
@@ -751,15 +788,15 @@ begin
   P := ClientToScreen(PointF(AX, AY));
   case AEvent of
     TWlPointerEvent.Move:
-      FCreate.Motion(FCreate.Data, TFmuxMotionKind.Move, P.X, P.Y, AState);
+      FCreate.Motion(FCreate.Data, TPointerAction.Move, P.X, P.Y, AState);
     TWlPointerEvent.Down:
       if not (FCreate.Popup and HandlePopupMenuPress(P)) then
-        FCreate.Motion(FCreate.Data, TFmuxMotionKind.Down, P.X, P.Y, AState);
+        FCreate.Motion(FCreate.Data, TPointerAction.Down, P.X, P.Y, AState);
     TWlPointerEvent.Up:
-      FCreate.Motion(FCreate.Data, TFmuxMotionKind.Up, P.X, P.Y, AState);
+      FCreate.Motion(FCreate.Data, TPointerAction.Up, P.X, P.Y, AState);
     TWlPointerEvent.Wheel:
       // FMX reads the wheel delta from Y (WHEEL_DELTA = 120 per notch, positive = up).
-      FCreate.Motion(FCreate.Data, TFmuxMotionKind.Scroll, 0, AWheelDelta, AState);
+      FCreate.Motion(FCreate.Data, TPointerAction.Scroll, 0, AWheelDelta, AState);
     TWlPointerEvent.Leave:
       begin
         F := Form;
@@ -778,9 +815,9 @@ begin
   FInput.Leave;
   if not InputAllowed(Self) or not Assigned(FCreate.Key) then
     Exit;
-  if (AEvent = TWlKeyEvent.Down) and HandleMainMenuKey(Form, AKey, AChar, FmuxStateToShiftState(AState)) then
+  if (AEvent = TWlKeyEvent.Down) and HandleMainMenuKey(Form, AKey, AChar, InputModifiers(AState)) then
     Exit;
-  FCreate.Key(FCreate.Data, TFmuxKeyKind(Ord(AEvent)), AKey, AChar, AState);
+  FCreate.Key(FCreate.Data, TKeyAction(Ord(AEvent)), AKey, AChar, AState);
 end;
 
 procedure TFmuxWindow.DoScaleChanged;
@@ -978,17 +1015,6 @@ begin
   WlBeginDragDrop(W, nil, nil);
 end;
 
-procedure RegisterDragService;
-begin
-  if GDragServiceRegistered then
-    Exit;
-  if GDragService = nil then
-    GDragService := TWaylandDragService.Create;
-  TPlatformServices.Current.RemovePlatformService(IFMXDragDropService);
-  TPlatformServices.Current.AddPlatformService(IFMXDragDropService, GDragService);
-  GDragServiceRegistered := True;
-end;
-
 {$ENDREGION}
 
 {$REGION 'TNativeWindowService'}
@@ -1045,7 +1071,7 @@ var
 begin
   W := WindowOf(AHandle);
   if W <> nil then
-    Result := W.Surface
+    Result := W.NativeSurface
   else
     Result := nil;
 end;
@@ -1197,7 +1223,7 @@ end;
 
 {$REGION 'Application'}
 
-procedure WlInit(Flags: Integer); cdecl;
+class procedure TWaylandDriver.ConnectDisplay;
 var
   Services: TPlatformServices;
 begin
@@ -1216,6 +1242,7 @@ begin
   if not GNativeServiceRegistered then
   begin
     GNativeServiceRegistered := True;
+    TPlatformServices.Current.AddPlatformService(IFMXDragDropService, TWaylandDragService.Create);
     TPlatformServices.Current.AddPlatformService(IFireLinuxNativeWindow, TNativeWindowService.Create);
     TPlatformServices.Current.AddPlatformService(IFMXWindowConstraintsService, TNativeWindowService.Create);
     TPlatformServices.Current.AddPlatformService(IFireLinuxWindowFrame, TWindowFrameService.Create);
@@ -1226,7 +1253,7 @@ begin
   end;
 end;
 
-procedure WlRun(IdleProc: TFmuxIdleProc); cdecl;
+class procedure TWaylandDriver.RunLoop(IdleProc: TLoopCallback);
 begin
   Disp.IdleProc :=
     procedure
@@ -1237,18 +1264,18 @@ begin
   Disp.RunLoop(nil);
 end;
 
-procedure WlTerminate; cdecl;
+class procedure TWaylandDriver.StopLoop;
 begin
   if WlDisplay <> nil then
     WlDisplay.Terminate;
 end;
 
-function WlHandleMessage: Boolean; cdecl;
+class function TWaylandDriver.Pump(Timeout: Integer): Boolean;
 begin
-  Result := Disp.ProcessEvents(0);
+  Result := Disp.ProcessEvents(Timeout);
 end;
 
-procedure WlWakeMainThread(Proc: TFmuxWakeMainThreadProc); cdecl;
+class procedure TWaylandDriver.Wake(Proc: TLoopCallback);
 var
   D: TWlDisplay;
 begin
@@ -1259,7 +1286,7 @@ begin
     D.Wake;
 end;
 
-function WlCreateTimer(Interval: Integer; TimerFunc: TFmuxTimerProc; Data, Code: Pointer): NativeInt; cdecl;
+class function TWaylandDriver.AddTimer(Interval: Integer; TimerFunc: TTimerCallback; Data, Code: Pointer): NativeInt;
 begin
   Result := Disp.CreateTimer(Interval,
     procedure
@@ -1268,7 +1295,7 @@ begin
     end);
 end;
 
-function WlDestroyTimer(Timer: NativeInt): Boolean; cdecl;
+class function TWaylandDriver.RemoveTimer(Timer: NativeInt): Boolean;
 begin
   Result := (WlDisplay <> nil) and WlDisplay.DestroyTimer(Timer);
 end;
@@ -1278,7 +1305,7 @@ begin
   Result := Disp.ModState or GGeneratedMods;
 end;
 
-function WlIsWayland: Boolean; cdecl;
+class function TWaylandDriver.IsWayland: Boolean;
 begin
   Result := True;
 end;
@@ -1287,37 +1314,34 @@ end;
 
 {$REGION 'Windows'}
 
-function WlCreateWindow(var CreateStruct: TFmuxCreateStruct): Pointer; cdecl;
+class function TWaylandDriver.CreateWindow(const CreateStruct: TWindowBinding): Pointer;
 var
   W: TFmuxWindow;
   Kind: TWlWindowKind;
 begin
-  RegisterDragService;
   if CreateStruct.Popup then
     Kind := TWlWindowKind.Popup
   else
     Kind := TWlWindowKind.Toplevel;
   W := TFmuxWindow.Create(Disp, Kind, CreateStruct.Transparent or CreateStruct.Popup);
   W.FCreate := CreateStruct;
-  W.FCreate.Title := nil;
+  W.FCreate.Title := '';
   W.FInput := AttachInput(W, W.FCreate);
-  W.ConfigureFrame(CreateStruct.BorderStyle = TFmuxBorderStyle.None,
-    CreateStruct.BorderStyle in [TFmuxBorderStyle.Sizeable, TFmuxBorderStyle.SizeToolWin],
-    CreateStruct.BorderStyle in [TFmuxBorderStyle.ToolWindow, TFmuxBorderStyle.SizeToolWin],
+  W.ConfigureFrame(CreateStruct.BorderStyle = TFmxFormBorderStyle.None,
+    CreateStruct.BorderStyle in [TFmxFormBorderStyle.Sizeable, TFmxFormBorderStyle.SizeToolWin],
+    CreateStruct.BorderStyle in [TFmxFormBorderStyle.ToolWindow, TFmxFormBorderStyle.SizeToolWin],
     CreateStruct.SystemMenuIcon, CreateStruct.MinimizeIcon, CreateStruct.MaximizeIcon);
-  if CreateStruct.Title <> nil then
-    W.SetTitle(CreateStruct.Title);
-  W.SetWindowRect(RectF(CreateStruct.X, CreateStruct.Y, CreateStruct.X + CreateStruct.Width,
-      CreateStruct.Y + CreateStruct.Height));
+  W.SetTitle(CreateStruct.Title);
+  W.SetWindowRect(CreateStruct.Bounds);
   W.FReportedWidth := W.Width;
   W.FReportedHeight := W.Height;
   WlLog(TWlLogLevel.Debug, 'CreateWindow %p "%s" popup %s %.0f,%.0f %.0fx%.0f', [Pointer(W), W.Title,
-      BoolToStr(CreateStruct.Popup, True), CreateStruct.X, CreateStruct.Y, CreateStruct.Width, CreateStruct.Height]);
+      BoolToStr(CreateStruct.Popup, True), CreateStruct.Bounds.Left, CreateStruct.Bounds.Top, CreateStruct.Bounds.Width, CreateStruct.Bounds.Height]);
   RegisterMenuWindow(W, CreateStruct);
   Result := W;
 end;
 
-procedure WlDestroyWindow(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.DestroyWindow(Wnd: Pointer);
 var
   W: TFmuxWindow;
   I: Integer;
@@ -1352,7 +1376,7 @@ begin
   W.Free;
 end;
 
-procedure WlSetMainWindow(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.SetMainWindow(Wnd: Pointer);
 begin
   GMainWindow := Win(Wnd);
 end;
@@ -1402,7 +1426,7 @@ begin
     Exit(GMainWindow);
 end;
 
-procedure WlShowWindow(Wnd: Pointer; Show: Boolean); cdecl;
+class procedure TWaylandDriver.ShowWindow(Wnd: Pointer; Show: Boolean);
 var
   W: TFmuxWindow;
 begin
@@ -1437,23 +1461,23 @@ begin
   end;
 end;
 
-procedure WlSetWindowState(Wnd: Pointer; AState: TFmuxWindowState); cdecl;
+class procedure TWaylandDriver.SetWindowState(Wnd: Pointer; AState: TWindowState);
 begin
   var W := Win(Wnd);
   if W = nil then
     Exit;
-  if AState = TFmuxWindowState.Minimized then
+  if AState = TWindowState.wsMinimized then
     ForgetInput(W);
   W.SetState(TWlWindowState(Ord(AState)));
 end;
 
-procedure WlSetWindowTitle(Wnd: Pointer; Title: PChar); cdecl;
+class procedure TWaylandDriver.SetWindowTitle(Wnd: Pointer; Title: PChar);
 begin
   if Win(Wnd) <> nil then
     Win(Wnd).SetTitle(Title);
 end;
 
-procedure WlSetWindowIcon(Wnd: Pointer; Data: Pointer; Size: Integer); cdecl;
+class procedure TWaylandDriver.SetWindowIcon(Wnd: Pointer; Data: Pointer; Size: Integer);
 var
   Stream: TMemoryStream;
   Source, Square: TBitmap;
@@ -1511,7 +1535,7 @@ begin
   end;
 end;
 
-procedure WlActivateWindow(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.ActivateWindow(Wnd: Pointer);
 var
   W: TFmuxWindow;
 begin
@@ -1526,7 +1550,7 @@ begin
   W.Activate;
 end;
 
-procedure WlWindowSendToBack(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.WindowSendToBack(Wnd: Pointer);
 var
   W, Next: TFmuxWindow;
   I: Integer;
@@ -1553,7 +1577,7 @@ begin
   end;
 end;
 
-procedure WlGetClientSize(Wnd: Pointer; var R: TPointF); cdecl;
+class procedure TWaylandDriver.GetClientSize(Wnd: Pointer; var R: TPointF);
 begin
   if Win(Wnd) <> nil then
     R := PointF(Win(Wnd).Width, Win(Wnd).Height)
@@ -1561,7 +1585,7 @@ begin
     R := PointF(0, 0);
 end;
 
-procedure WlSetClientSize(Wnd: Pointer; R: TPointF); cdecl;
+class procedure TWaylandDriver.SetClientSize(Wnd: Pointer; R: TPointF);
 var
   W: TFmuxWindow;
   OldW, OldH: Integer;
@@ -1579,7 +1603,7 @@ begin
     W.ReportBounds;
 end;
 
-procedure WlGetWindowRect(Wnd: Pointer; var R: TRectF); cdecl;
+class procedure TWaylandDriver.GetWindowRect(Wnd: Pointer; var R: TRectF);
 var
   W: TFmuxWindow;
 begin
@@ -1590,7 +1614,7 @@ begin
     R := TRectF.Empty;
 end;
 
-procedure WlSetWindowRect(Wnd: Pointer; R: TRectF); cdecl;
+class procedure TWaylandDriver.SetWindowRect(Wnd: Pointer; R: TRectF);
 begin
   if Win(Wnd) = nil then
     Exit;
@@ -1598,19 +1622,19 @@ begin
   Win(Wnd).SetWindowRect(R);
 end;
 
-procedure WlInvalidateRect(Wnd: Pointer; R: TRectF); cdecl;
+class procedure TWaylandDriver.InvalidateRect(Wnd: Pointer; R: TRectF);
 begin
   if Win(Wnd) <> nil then
     Win(Wnd).Invalidate(R);
 end;
 
-procedure WlProcessUpdates(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.ProcessUpdates(Wnd: Pointer);
 begin
   if Win(Wnd) <> nil then
     Win(Wnd).PaintNow;
 end;
 
-function WlClientToScreen(Wnd: Pointer; Point: TPointF): TPointF; cdecl;
+class function TWaylandDriver.ClientToScreen(Wnd: Pointer; Point: TPointF): TPointF;
 begin
   if Win(Wnd) <> nil then
     Result := Win(Wnd).ClientToScreen(Point)
@@ -1618,7 +1642,7 @@ begin
     Result := Point;
 end;
 
-function WlScreenToClient(Wnd: Pointer; Point: TPointF): TPointF; cdecl;
+class function TWaylandDriver.ScreenToClient(Wnd: Pointer; Point: TPointF): TPointF;
 begin
   if Win(Wnd) <> nil then
     Result := Win(Wnd).ScreenToClient(Point)
@@ -1626,7 +1650,7 @@ begin
     Result := Point;
 end;
 
-function WlGetWindowScale(Wnd: Pointer): Single; cdecl;
+class function TWaylandDriver.GetWindowScale(Wnd: Pointer): Single;
 begin
   if Win(Wnd) <> nil then
     Result := Win(Wnd).Scale
@@ -1634,40 +1658,40 @@ begin
     Result := 1;
 end;
 
-function WlGetWindowFullScreen(Wnd: Pointer): Boolean; cdecl;
+class function TWaylandDriver.GetWindowFullScreen(Wnd: Pointer): Boolean;
 begin
   Result := (Win(Wnd) <> nil) and Win(Wnd).FullScreen;
 end;
 
-procedure WlSetWindowFullScreen(Wnd: Pointer; AValue: Boolean); cdecl;
+class procedure TWaylandDriver.SetWindowFullScreen(Wnd: Pointer; AValue: Boolean);
 begin
   if Win(Wnd) <> nil then
     Win(Wnd).SetFullScreen(AValue);
 end;
 
-procedure WlSetCapture(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.SetCapture(Wnd: Pointer);
 begin
   var W := Win(Wnd);
   if CanReceive(W) then
     GCapture := W;
 end;
 
-procedure WlReleaseCapture(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.ReleaseCapture(Wnd: Pointer);
 begin
   if GCapture = Wnd then
     GCapture := nil;
 end;
 
-function WlGetWindowNativeHandle(Wnd: Pointer): Pointer; cdecl;
+class function TWaylandDriver.GetWindowNativeHandle(Wnd: Pointer): Pointer;
 begin
   // Not a GtkWindow: the wl_surface (see also IFireLinuxNativeWindow).
   if Win(Wnd) <> nil then
-    Result := Win(Wnd).Surface
+    Result := Win(Wnd).NativeSurface
   else
     Result := nil;
 end;
 
-function WlShowModal(Wnd: Pointer; Proc: TFmuxModal): Integer; cdecl;
+class function TWaylandDriver.ShowModal(Wnd: Pointer; Proc: TModalCallback): Integer;
 var
   W: TFmuxWindow;
   R: Integer;
@@ -1711,7 +1735,7 @@ end;
 
 {$REGION 'Screens and pointer'}
 
-function WlGetScreenSize: TPointF; cdecl;
+class function TWaylandDriver.GetScreenSize: TPointF;
 var
   O: TWlOutput;
 begin
@@ -1722,11 +1746,10 @@ begin
     Result := PointF(1920, 1080);
 end;
 
-function WlGetScreenScale: Single; cdecl;
+class function TWaylandDriver.GetScreenScale: Single;
 var
   O: TWlOutput;
 begin
-  InstallDefault3D;
   O := Disp.PrimaryOutput;
   if O <> nil then
     Result := O.Scale
@@ -1734,7 +1757,7 @@ begin
     Result := 1;
 end;
 
-function WlGetDisplayInfo(DisplayInfo: PFmuxDisplayInfo; Index: Integer): Integer; cdecl;
+class function TWaylandDriver.GetDisplayInfo(DisplayInfo: POutputInfo; Index: Integer): Integer;
 var
   Outs: TArray<TWlOutput>;
 begin
@@ -1742,6 +1765,9 @@ begin
   Result := Max(1, Length(Outs));
   if (DisplayInfo = nil) or (Index < 0) or (Index >= Result) then
     Exit;
+  DisplayInfo.Scale := 1;
+  if Length(Outs) > 0 then
+    DisplayInfo.Scale := Outs[Index].Scale;
   DisplayInfo.Primary := Index = 0;
   if Length(Outs) = 0 then
     DisplayInfo.BoundsRect := Rect(0, 0, 1920, 1080)
@@ -1753,7 +1779,7 @@ begin
     DisplayInfo.WorkareaRect := Outs[Index].Workarea;
 end;
 
-function WlGetDisplayFromPoint(Point: TPoint): Integer; cdecl;
+class function TWaylandDriver.GetDisplayFromPoint(Point: TPoint): Integer;
 var
   Outs: TArray<TWlOutput>;
   I: Integer;
@@ -1777,7 +1803,7 @@ begin
   end;
 end;
 
-function WlGetDisplayFromWindow(Wnd: Pointer): Integer; cdecl;
+class function TWaylandDriver.GetDisplayFromWindow(Wnd: Pointer): Integer;
 var
   Outs: TArray<TWlOutput>;
   O: TWlOutput;
@@ -1791,10 +1817,10 @@ begin
   for I := 0 to High(Outs) do
     if Outs[I] = O then
       Exit(I);
-  Result := Max(0, WlGetDisplayFromPoint(Win(Wnd).Origin.Round));
+  Result := Max(0, TWaylandDriver.GetDisplayFromPoint(Win(Wnd).Origin.Round));
 end;
 
-function WlGetMousePos: TPointF; cdecl;
+class function TWaylandDriver.GetMousePos: TPointF;
 begin
   if GGeneratedWindow <> nil then
     Result := GGeneratedPoint
@@ -1802,7 +1828,7 @@ begin
     Result := Disp.PointerScreenPos;
 end;
 
-procedure WlSetCursor(Cursor: Integer); cdecl;
+class procedure TWaylandDriver.SetCursor(Cursor: Integer);
 begin
   Disp.SetCursor(Cursor);
 end;
@@ -1973,7 +1999,7 @@ begin
     Result := CopyFrame(Buf.Width, Buf.Height, Buf.Data);
 end;
 
-function WlTakeScreenshot: Pointer; cdecl;
+class function TWaylandDriver.TakeScreenshot: Pointer;
 var
   Parent, Path: string;
   F: TFileStream;
@@ -2156,7 +2182,7 @@ begin
   if Down then
   begin
     GGeneratedDismissButtons := GGeneratedDismissButtons and not Bits[N];
-    Result := LocalPointer(TWlPointerEvent.Down, WlGetMousePos, Bits[N], 0);
+    Result := LocalPointer(TWlPointerEvent.Down, TWaylandDriver.GetMousePos, Bits[N], 0);
   end
   else if GGeneratedDismissButtons and Bits[N] <> 0 then
   begin
@@ -2165,7 +2191,7 @@ begin
   end
   else
     Result := (GGeneratedButtons and Bits[N] <> 0) and
-      LocalPointer(TWlPointerEvent.Up, WlGetMousePos, Bits[N], 0);
+      LocalPointer(TWlPointerEvent.Up, TWaylandDriver.GetMousePos, Bits[N], 0);
 end;
 
 function WlGenMouseDown(Button: Integer): Boolean; cdecl;
@@ -2191,7 +2217,7 @@ begin
   // FMX.Platform.Linux reads only Y. Follow X11's mapping for a horizontal-only wheel.
   if V = 0 then
     V := -H;
-  Result := LocalPointer(TWlPointerEvent.Wheel, WlGetMousePos, 0, 120 * V);
+  Result := LocalPointer(TWlPointerEvent.Wheel, TWaylandDriver.GetMousePos, 0, 120 * V);
 end;
 
 function WlGenerateKey(Key: Cardinal; Ch: Char; State: Integer; Down: Boolean): Boolean;
@@ -2336,7 +2362,7 @@ end;
 procedure CancelImeComposition;
 var
   Data: Pointer;
-  Proc: TFmuxImeCommitProc;
+  Proc: TPreeditCallback;
 begin
   Data := GImeData;
   Proc := GImeChanged;
@@ -2587,7 +2613,7 @@ begin
   end;
 end;
 
-procedure WlImeEnterControl(Wnd: Pointer; StartProc, ChangedProc, CommitProc: TFmuxImeCommitProc; Rect: TRect; Data: Pointer); cdecl;
+class procedure TWaylandDriver.ImeEnterControl(Wnd: Pointer; StartProc, ChangedProc, CommitProc: TPreeditCallback; Rect: TRect; Data: Pointer);
 begin
   if Win(Wnd) = nil then
     Exit;
@@ -2614,7 +2640,7 @@ begin
     end);
 end;
 
-procedure WlImeExitControl(Wnd: Pointer); cdecl;
+class procedure TWaylandDriver.ImeExitControl(Wnd: Pointer);
 begin
   if (GImeWindow = nil) or (GImeWindow <> Win(Wnd)) then
     Exit;
@@ -2627,7 +2653,7 @@ begin
   GImeCommit := nil;
 end;
 
-procedure WlImeSetCaretPos(Value: TPoint); cdecl;
+class procedure TWaylandDriver.ImeSetCaretPos(Value: TPoint);
 begin
   // Value is a text index (column/line), not a pixel coordinate. Poll the actual caret after FMX updates it.
 end;
@@ -2641,71 +2667,26 @@ end;
 
 procedure AssignWaylandApi;
 begin
+  Driver := TWaylandDriver;
   GDumpDir := GetEnvironmentVariable('FIRELINUX_DUMP_DIR');
-  FMUX.Api.FmuxInit := WlInit;
-  FMUX.Api.FmuxRun := WlRun;
-  FMUX.Api.FmuxTerminate := WlTerminate;
-  FMUX.Api.FmuxHandleMessage := WlHandleMessage;
-  FMUX.Api.FmuxWakeMainThread := WlWakeMainThread;
-  FMUX.Api.FmuxCreateTimer := WlCreateTimer;
-  FMUX.Api.FmuxDestroyTimer := WlDestroyTimer;
-  FMUX.Api.FmuxGetKeyState := WlGetKeyState;
-  FMUX.Api.IsWayland := WlIsWayland;
+  FireLinux.Api.FmuxGetKeyState := WlGetKeyState;
 
-  FMUX.Api.FmuxCreateWindow := WlCreateWindow;
-  FMUX.Api.FmuxDestroyWindow := WlDestroyWindow;
-  FMUX.Api.FmuxSetMainWindow := WlSetMainWindow;
-  FMUX.Api.FmuxShowWindow := WlShowWindow;
-  FMUX.Api.FmuxSetWindowState := WlSetWindowState;
-  FMUX.Api.FmuxSetWindowTitle := WlSetWindowTitle;
-  FMUX.Api.FmuxSetWindowIcon := WlSetWindowIcon; // partial: compositor icon requires xdg-toplevel-icon-v1
-  FMUX.Api.FmuxActivateWindow := WlActivateWindow; // partial: xdg-activation request (compositor decides)
-  FMUX.Api.FmuxWindowBringToFront := WlActivateWindow; // partial: xdg-activation request (compositor decides)
-  FMUX.Api.FmuxWindowSendToBack := WlWindowSendToBack;
-  FMUX.Api.FmuxGetClientSize := WlGetClientSize;
-  FMUX.Api.FmuxSetClientSize := WlSetClientSize;
-  FMUX.Api.FmuxGetWindowRect := WlGetWindowRect;
-  FMUX.Api.FmuxSetWindowRect := WlSetWindowRect; // partial: the position of toplevels is virtual
-  FMUX.Api.FmuxInvalidateRect := WlInvalidateRect;
-  FMUX.Api.FmuxProcessUpdates := WlProcessUpdates;
-  FMUX.Api.FmuxClientToScreen := WlClientToScreen;
-  FMUX.Api.FmuxScreenToClient := WlScreenToClient;
-  FMUX.Api.FmuxGetWindowScale := WlGetWindowScale;
-  FMUX.Api.FmuxGetWindowFullScreen := WlGetWindowFullScreen;
-  FMUX.Api.FmuxSetWindowFullScreen := WlSetWindowFullScreen;
-  FMUX.Api.FmuxSetCapture := WlSetCapture;
-  FMUX.Api.FmuxReleaseCapture := WlReleaseCapture;
-  FMUX.Api.FmuxGetWindowNativeHandle := WlGetWindowNativeHandle; // partial: returns the wl_surface
-  FMUX.Api.FmuxGetWindowNativeDrawingHandle := WlGetWindowNativeHandle; // partial: returns the wl_surface
-  FMUX.Api.FmuxShowModal := WlShowModal;
-
-  FMUX.Api.FmuxGetScreenSize := WlGetScreenSize;
-  FMUX.Api.FmuxGetScreenScale := WlGetScreenScale;
-  FMUX.Api.FmuxGetDisplayInfo := WlGetDisplayInfo;
-  FMUX.Api.FmuxGetDisplayFromWindow := WlGetDisplayFromWindow;
-  FMUX.Api.FmuxGetDisplayFromPoint := WlGetDisplayFromPoint;
-  FMUX.Api.FmuxGetMousePos := WlGetMousePos; // partial: last position over an own window
-  FMUX.Api.FmuxSetCursor := WlSetCursor;
   ConfigureDesktop(WlFrame, WlBeginRemote, WlEndRemote);
-  FMUX.Api.FmuxTakeScreenshot := WlTakeScreenshot;
-  FMUX.Api.FmuxGetDefaultCursor := WlGetDefaultCursor;
-  FMUX.Api.FmuxGetCursor := WlGetCursor;
-  FMUX.Api.FmuxGetCursorBitmap := WlGetCursorBitmap;
-  FMUX.Api.FmuxGenMouseMove := WlGenMouseMove;
-  FMUX.Api.FmuxGenMouseDown := WlGenMouseDown;
-  FMUX.Api.FmuxGenMouseUp := WlGenMouseUp;
-  FMUX.Api.FmuxGenMouseWheel := WlGenMouseWheel;
-  FMUX.Api.FmuxGenKeyDown := WlGenKeyDown;
-  FMUX.Api.FmuxGenKeyUp := WlGenKeyUp;
+  FireLinux.Api.FmuxGetDefaultCursor := WlGetDefaultCursor;
+  FireLinux.Api.FmuxGetCursor := WlGetCursor;
+  FireLinux.Api.FmuxGetCursorBitmap := WlGetCursorBitmap;
+  FireLinux.Api.FmuxGenMouseMove := WlGenMouseMove;
+  FireLinux.Api.FmuxGenMouseDown := WlGenMouseDown;
+  FireLinux.Api.FmuxGenMouseUp := WlGenMouseUp;
+  FireLinux.Api.FmuxGenMouseWheel := WlGenMouseWheel;
+  FireLinux.Api.FmuxGenKeyDown := WlGenKeyDown;
+  FireLinux.Api.FmuxGenKeyUp := WlGenKeyUp;
 
   AssignClipboardApi(WlClipboardFormats, WlClipboardReadFormat, WlClipboardWriteFormats);
 
   ConfigureDialogHooks(DialogPump, DialogBeginModal, DialogEndModal);
 
-  FMUX.Api.FmuxImeEnterControl := WlImeEnterControl; // partial: FMUX callbacks have no preedit cursor/segment attributes
-  FMUX.Api.FmuxImeExitControl := WlImeExitControl;
-  FMUX.Api.FmuxImeSetCaretPos := WlImeSetCaretPos;
-  FMUX.Api.FmuxBeginDragDrop := WlBeginDragDrop;
+  FireLinux.Api.FmuxBeginDragDrop := WlBeginDragDrop;
   ConfigureOpenGL(TEglPlatform.Wayland, WaylandEglDisplay);
 end;
 
@@ -2714,7 +2695,6 @@ initialization
 finalization
   GDragObject := Default(TDragObject);
   GDragWatch.Free;
-  GDragService := nil;
   FreeAndNil(GDialogParents);
   FreeAndNil(GModalStack);
   FreeAndNil(GWindowStack);
