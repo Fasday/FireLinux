@@ -1,5 +1,5 @@
 # Copies left by the previous FMUX build step
-!/src/FMUX.Api.pas
+!/src/Compatibility/FMUX.Api.pas
 gen/
 
 # Build output
@@ -44,3 +44,34 @@ desktop.ini
 *.dsv
 /codex-work/*
 /tests/*
+!/tests/PlatformChecks.dpr
+!/tests/PeerChecks.dpr
+!/tests/SceneChecks.dpr
+!/tests/ComponentChecks.dpr
+!/tests/Host/
+!/tests/WindowLifecycleChecks.dpr
+!/tests/ResourceLeakChecks.dpr
+!/tests/InputChecks.dpr
+!/tests/MainMenuChecks.dpr
+!/tests/DisplayChecks.dpr
+!/tests/CairoChecks.dpr
+!/tests/OpenGLChecks.dpr
+!/tests/VulkanChecks.dpr
+!/tests/Form3DChecks.dpr
+!/tests/CameraChecks.dpr
+!/tests/LegacyMenuChecks.dpr
+!/tests/DBusChecks.dpr
+!/tests/DialogChecks.dpr
+!/tests/FMXFileDialogChecks.dpr
+!/tests/FMXWindowChecks.dpr
+!/tests/HelloDemoChecks.dpr
+!/tests/TextInputChecks.dpr
+!/tests/FMXImeChecks.dpr
+!/tests/DragDropChecks.dpr
+!/tests/WindowChecks.dpr
+!/tests/CanvasCheck/
+!/tests/CheckSupport.pas
+!/tests/CheckRunner.pas
+!/tests/run.ps1
+!/tests/wslg-check.ps1
+!/tests/README.md
